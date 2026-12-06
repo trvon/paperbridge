@@ -1365,6 +1365,113 @@ impl PaperbridgeService {
         paper::query(&structure, selector)
     }
 
+    /// Extract page-anchored verbatim snippets from a Zotero item or cached
+    /// Paperseed paper. Prefers raw `pdftotext` form-feed page breaks when a
+    /// local PDF is available, falling back to stored fulltext.
+    pub async fn query_paper_snippets(
+        &self,
+        item_key: &str,
+        attachment_key: Option<&str>,
+        opts: paper::snippet::SnippetQueryOptions,
+    ) -> Result<paper::snippet::PaperSnippetResult> {
+        if let Some(api) = &self.paperseed
+            && let Ok(cached) = api.get_cached_paper(item_key)
+        {
+            if attachment_key.is_some() {
+                return Err(ZoteroMcpError::InvalidInput(format!(
+                    "cached paper '{item_key}' does not support --attachment (attachment overrides apply only to Zotero library items).\nTry:\n  paperbridge papers query --key {item_key} --snippet <TEXT>"
+                )));
+            }
+            let pdf_path = std::path::Path::new(&cached.stored_path);
+            let is_pdf = cached.mime.eq_ignore_ascii_case("application/pdf")
+                || pdf_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+            if is_pdf
+                && pdf_path.is_file()
+                && let Some(raw) = paper::snippet::extract_raw_pdftotext_pages(pdf_path).await
+            {
+                let (pages, kind) = paper::snippet::split_into_pages(&raw, None, true);
+                return paper::snippet::extract_snippets(
+                    item_key,
+                    Some(cached.paper_id),
+                    None,
+                    &pages,
+                    kind,
+                    &opts,
+                );
+            }
+            let fulltext = api.get_cached_paper_fulltext(item_key)?;
+            let (pages, kind) = paper::snippet::split_into_pages(
+                &fulltext.content,
+                fulltext.total_pages.or(fulltext.indexed_pages),
+                false,
+            );
+            return paper::snippet::extract_snippets(
+                item_key,
+                Some(cached.paper_id),
+                None,
+                &pages,
+                kind,
+                &opts,
+            );
+        }
+
+        let item = self.backend.get_item(item_key).await?;
+        let selected_attachment = pdf::select_attachment_for_reading(
+            &item.attachments,
+            attachment_key,
+        )
+        .ok_or_else(|| {
+            ZoteroMcpError::InvalidInput(format!("no attachments available for item '{item_key}'"))
+        })?;
+
+        if let Some(path_str) = selected_attachment.path.as_deref() {
+            let pdf_path = std::path::Path::new(path_str);
+            let is_pdf = selected_attachment
+                .content_type
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("application/pdf"))
+                || pdf_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+            if is_pdf
+                && pdf_path.is_file()
+                && let Some(raw) = paper::snippet::extract_raw_pdftotext_pages(pdf_path).await
+            {
+                let (pages, kind) = paper::snippet::split_into_pages(&raw, None, true);
+                return paper::snippet::extract_snippets(
+                    item_key,
+                    None,
+                    Some(selected_attachment.key.clone()),
+                    &pages,
+                    kind,
+                    &opts,
+                );
+            }
+        }
+
+        let fulltext = self
+            .backend
+            .get_item_fulltext(&selected_attachment.key)
+            .await?;
+        let (pages, kind) = paper::snippet::split_into_pages(
+            &fulltext.content,
+            fulltext.total_pages.or(fulltext.indexed_pages),
+            false,
+        );
+        paper::snippet::extract_snippets(
+            item_key,
+            None,
+            Some(selected_attachment.key.clone()),
+            &pages,
+            kind,
+            &opts,
+        )
+    }
+
     /// Build a deterministic SKILL.md scaffold from a paper's parsed structure.
     /// Accepts a Zotero item key or a cached Paperseed paper ID (same routing
     /// as `get_paper_structure`).

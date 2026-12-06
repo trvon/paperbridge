@@ -2,6 +2,7 @@ pub mod docker;
 pub mod fallback;
 pub mod grobid;
 pub mod selector;
+pub mod snippet;
 pub mod tei;
 
 use crate::error::Result;

@@ -307,7 +307,7 @@ pub struct SearchVoxPayload {
     pub prepared: ItemVoxPayload,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Eq, PartialEq, schemars::JsonSchema)]
 pub struct CrossrefWork {
     pub doi: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -317,6 +317,20 @@ pub struct CrossrefWork {
     pub year: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal: Option<String>,
+    /// Primary venue title from Crossref `container-title` (journal, proceedings, or book).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_title: Option<String>,
+    /// Conference proceedings or book title for proceedings/chapter works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub booktitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub article_number: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abstract_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -326,6 +340,9 @@ pub struct CrossrefWork {
     pub resource_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publisher: Option<String>,
+    /// Publisher address from Crossref `publisher-location` (maps to BibTeX `address`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher_location: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

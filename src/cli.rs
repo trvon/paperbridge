@@ -186,6 +186,9 @@ pub enum Command {
     ResolveDoi {
         #[arg(long)]
         doi: String,
+        /// Emit a formatted BibTeX entry instead of metadata output
+        #[arg(long)]
+        bibtex: bool,
     },
 
     #[command(
@@ -435,6 +438,12 @@ pub enum PapersAction {
         /// Abstract cap for --detail full (default 280; 0 means unlimited)
         #[arg(long)]
         abstract_max_chars: Option<usize>,
+        /// Append a structured JSONL search-audit record to this file
+        #[arg(long, value_name = "FILE")]
+        audit_jsonl: Option<String>,
+        /// Log the search-audit JSONL record into the local YAMS store
+        #[arg(long)]
+        log_yams: bool,
     },
     /// Open a paper by hit_id / DOI / arXiv / research hash / Zotero key / cache id
     Open {
@@ -504,6 +513,9 @@ pub enum PapersAction {
         /// DOI to resolve (e.g. 10.1038/nature12373)
         #[arg(long)]
         doi: String,
+        /// Emit a formatted BibTeX entry instead of metadata output
+        #[arg(long)]
+        bibtex: bool,
     },
     /// Check institutional holdings and open the best route in the default browser
     Access {
@@ -569,14 +581,33 @@ pub enum PapersAction {
         #[arg(long)]
         attachment: Option<String>,
     },
-    /// Evaluate a dotted-path selector against a paper's structure
+    /// Query a paper's structure (--selector) or extract page-anchored verbatim snippets (--snippet / --page)
     Query {
         /// Zotero item key or cached paper id
         #[arg(long)]
         key: String,
         /// Dotted-path selector (e.g. "metadata.title", "sections[0].heading")
+        #[arg(
+            long,
+            required_unless_present_any = ["snippet", "page"],
+            conflicts_with_all = ["snippet", "page", "context_chars", "max_snippets", "case_sensitive"]
+        )]
+        selector: Option<String>,
+        /// Extract page-anchored verbatim snippets matching this text
+        #[arg(long, visible_alias = "verbatim", value_name = "TEXT")]
+        snippet: Option<String>,
+        /// 1-based page number to filter snippets (or return full verbatim page text when --snippet is omitted)
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+        page: Option<u32>,
+        /// Characters of verbatim context before and after each match (default 160, max 4000)
+        #[arg(long, value_name = "CHARS", value_parser = clap::value_parser!(u32).range(0..=4000))]
+        context_chars: Option<u32>,
+        /// Maximum number of snippets to return (default 10, max 100)
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=100))]
+        max_snippets: Option<u32>,
+        /// Match --snippet with case sensitivity
         #[arg(long)]
-        selector: String,
+        case_sensitive: bool,
         /// Optional attachment key override
         #[arg(long)]
         attachment: Option<String>,
@@ -1332,9 +1363,107 @@ mod tests {
                 action: PapersAction::Query {
                     key,
                     selector,
+                    snippet: None,
+                    page: None,
+                    context_chars: None,
+                    max_snippets: None,
+                    case_sensitive: false,
                     attachment: None,
                 }
-            }) if key == "ITEMA" && selector == "metadata.doi"
+            }) if key == "ITEMA" && selector.as_deref() == Some("metadata.doi")
+        ));
+    }
+
+    #[test]
+    fn parse_papers_query_snippet_and_page_flags() {
+        let cli = Cli::try_parse_from([
+            "paperbridge",
+            "papers",
+            "query",
+            "--key",
+            "ITEMA",
+            "--snippet",
+            "constant-time",
+            "--page",
+            "3",
+            "--context-chars",
+            "120",
+            "--max-snippets",
+            "5",
+            "--case-sensitive",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Papers {
+                action: PapersAction::Query {
+                    key,
+                    selector: None,
+                    snippet,
+                    page: Some(3),
+                    context_chars: Some(120),
+                    max_snippets: Some(5),
+                    case_sensitive: true,
+                    attachment: None,
+                }
+            }) if key == "ITEMA" && snippet.as_deref() == Some("constant-time")
+        ));
+
+        // --selector and --snippet are mutually exclusive.
+        assert!(
+            Cli::try_parse_from([
+                "paperbridge",
+                "papers",
+                "query",
+                "--key",
+                "ITEMA",
+                "--selector",
+                "metadata.title",
+                "--snippet",
+                "foo",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_papers_resolve_doi_bibtex_and_search_audit_flags() {
+        let cli = Cli::try_parse_from([
+            "paperbridge",
+            "papers",
+            "resolve-doi",
+            "--doi",
+            "10.1145/3460120.3484766",
+            "--bibtex",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Papers {
+                action: PapersAction::ResolveDoi { doi, bibtex: true }
+            }) if doi == "10.1145/3460120.3484766"
+        ));
+
+        let search_cli = Cli::try_parse_from([
+            "paperbridge",
+            "papers",
+            "search",
+            "--query",
+            "transformers",
+            "--audit-jsonl",
+            "audit.jsonl",
+            "--log-yams",
+        ])
+        .unwrap();
+        assert!(matches!(
+            search_cli.command,
+            Some(Command::Papers {
+                action: PapersAction::Search {
+                    audit_jsonl,
+                    log_yams: true,
+                    ..
+                }
+            }) if audit_jsonl.as_deref() == Some("audit.jsonl")
         ));
     }
 
