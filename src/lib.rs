@@ -1,4 +1,5 @@
 pub mod access;
+pub mod audit;
 pub mod backend;
 pub mod backends;
 pub mod book;

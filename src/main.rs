@@ -225,6 +225,8 @@ async fn async_main(cli: Cli) -> paperbridge::Result<()> {
                 limit,
                 detail,
                 abstract_max_chars,
+                audit_jsonl,
+                log_yams,
             } => {
                 handle_papers_search(
                     config,
@@ -238,6 +240,8 @@ async fn async_main(cli: Cli) -> paperbridge::Result<()> {
                         limit,
                         detail,
                         abstract_max_chars,
+                        audit_jsonl,
+                        log_yams,
                     },
                     output,
                 )
@@ -289,8 +293,8 @@ async fn async_main(cli: Cli) -> paperbridge::Result<()> {
                 handle_papers_citations(config, args, CitationDirection::Related, &[], output)
                     .await?
             }
-            PapersAction::ResolveDoi { doi } => {
-                handle_papers_resolve_doi(config, doi, output).await?
+            PapersAction::ResolveDoi { doi, bibtex } => {
+                handle_papers_resolve_doi(config, doi, bibtex, output).await?
             }
             PapersAction::Access {
                 doi,
@@ -342,8 +346,38 @@ async fn async_main(cli: Cli) -> paperbridge::Result<()> {
             PapersAction::Query {
                 key,
                 selector,
+                snippet,
+                page,
+                context_chars,
+                max_snippets,
+                case_sensitive,
                 attachment,
-            } => handle_paper_query(config, key, selector, attachment, output).await?,
+            } => {
+                if let Some(selector) = selector {
+                    handle_paper_query(config, key, selector, attachment, output).await?
+                } else {
+                    handle_paper_query_snippets(
+                        config,
+                        key,
+                        attachment,
+                        paperbridge::paper::snippet::SnippetQueryOptions {
+                            query: snippet,
+                            page,
+                            context_chars: context_chars
+                                .map_or(paperbridge::paper::snippet::DEFAULT_CONTEXT_CHARS, |n| {
+                                    n as usize
+                                }),
+                            max_snippets: max_snippets
+                                .map_or(paperbridge::paper::snippet::DEFAULT_MAX_SNIPPETS, |n| {
+                                    n as usize
+                                }),
+                            case_sensitive,
+                        },
+                        output,
+                    )
+                    .await?
+                }
+            }
             PapersAction::Skill { key, attachment } => {
                 handle_paper_skill(config, key, attachment).await?
             }
@@ -486,14 +520,16 @@ async fn async_main(cli: Cli) -> paperbridge::Result<()> {
                     limit: None,
                     detail: None,
                     abstract_max_chars: None,
+                    audit_jsonl: None,
+                    log_yams: false,
                 },
                 output,
             )
             .await?;
         }
-        Some(Command::ResolveDoi { doi }) => {
+        Some(Command::ResolveDoi { doi, bibtex }) => {
             warn!("'resolve-doi' is deprecated; use 'paperbridge papers resolve-doi' instead");
-            handle_papers_resolve_doi(config, doi, output).await?;
+            handle_papers_resolve_doi(config, doi, bibtex, output).await?;
         }
 
         Some(Command::Serve { profile }) => {
@@ -1166,6 +1202,8 @@ struct PapersSearchArgs {
     limit: Option<u32>,
     detail: Option<SearchDetail>,
     abstract_max_chars: Option<usize>,
+    audit_jsonl: Option<String>,
+    log_yams: bool,
 }
 
 async fn handle_papers_search(
@@ -1187,7 +1225,16 @@ async fn handle_papers_search(
         detail: args.detail.unwrap_or(SearchDetail::Compact),
         abstract_max_chars: args.abstract_max_chars,
     };
-    let result = service.search_papers(opts).await?;
+    let result = service.search_papers(opts.clone()).await?;
+    if args.audit_jsonl.is_some() || args.log_yams {
+        let record = paperbridge::audit::build_search_audit_record(&opts, &result);
+        if let Some(path) = args.audit_jsonl.as_deref() {
+            paperbridge::audit::append_audit_jsonl(std::path::Path::new(path), &record)?;
+        }
+        if args.log_yams {
+            paperbridge::audit::log_audit_to_yams(&record)?;
+        }
+    }
     print_output(&result.agent_output(), output)
 }
 
@@ -1273,10 +1320,15 @@ async fn handle_papers_citations(
 async fn handle_papers_resolve_doi(
     config: Config,
     doi: String,
+    bibtex: bool,
     output: OutputFormat,
 ) -> paperbridge::Result<()> {
     let service = build_service(config)?;
     let work = service.resolve_doi_with_notices(&doi).await?;
+    if bibtex {
+        println!("{}", paperbridge::crossref::format_bibtex(&work));
+        return Ok(());
+    }
     print_output(&work, output)
 }
 
@@ -1577,6 +1629,20 @@ async fn handle_paper_query(
         .query_paper(&key, &selector, attachment.as_deref())
         .await?;
     print_output(&value, output)
+}
+
+async fn handle_paper_query_snippets(
+    config: Config,
+    key: String,
+    attachment: Option<String>,
+    opts: paperbridge::paper::snippet::SnippetQueryOptions,
+    output: OutputFormat,
+) -> paperbridge::Result<()> {
+    let service = build_service(config)?;
+    let result = service
+        .query_paper_snippets(&key, attachment.as_deref(), opts)
+        .await?;
+    print_output(&result, output)
 }
 
 async fn handle_paper_skill(

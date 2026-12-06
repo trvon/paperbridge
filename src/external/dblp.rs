@@ -3,7 +3,6 @@ use crate::external::send_with_retry;
 use crate::models::{PaperHit, PaperSource};
 use reqwest::Client;
 use serde::Deserialize;
-use std::ops::Not;
 use std::time::Duration;
 
 const DEFAULT_BASE_URL: &str = "https://dblp.org";
@@ -46,21 +45,50 @@ impl DblpClient {
             self.base_url
         );
 
-        let response = send_with_retry("dblp", self.client.get(&url)).await?;
+        let response = send_with_retry(
+            "dblp",
+            self.client
+                .get(&url)
+                .header(reqwest::header::ACCEPT, "application/json"),
+        )
+        .await?;
         let status = response.status();
-        if status.is_success().not() {
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let body = response.text().await?;
+
+        if is_bot_challenge(status, &content_type, &body) {
             return Err(ZoteroMcpError::Api {
                 status: status.as_u16(),
-                message: format!("DBLP API error at {url}"),
+                message: format!(
+                    "DBLP blocked automated request with anti-bot challenge (HTTP {})",
+                    status.as_u16()
+                ),
+            });
+        }
+        if status != reqwest::StatusCode::OK {
+            return Err(ZoteroMcpError::Api {
+                status: status.as_u16(),
+                message: format!("DBLP API error (HTTP {}) at {url}", status.as_u16()),
             });
         }
 
-        let raw: RawDblpResponse = response.json().await?;
+        let raw: RawDblpResponse = serde_json::from_str(&body)
+            .map_err(|err| ZoteroMcpError::Serde(format!("DBLP JSON decode error: {err}")))?;
         Ok(raw
             .result
             .hits
             .and_then(|h| h.hit)
-            .map(|hits| hits.into_iter().map(|h| convert_info(h.info)).collect())
+            .map(|hits| {
+                hits.into_vec()
+                    .into_iter()
+                    .map(|h| convert_info(h.info))
+                    .collect()
+            })
             .unwrap_or_default())
     }
 }
@@ -70,6 +98,51 @@ impl std::fmt::Debug for DblpClient {
         f.debug_struct("DblpClient")
             .field("base_url", &self.base_url)
             .finish()
+    }
+}
+
+fn is_bot_challenge(status: reqwest::StatusCode, content_type: &str, body: &str) -> bool {
+    let lower_body = body.to_ascii_lowercase();
+    if lower_body.contains("anubis_challenge")
+        || lower_body.contains("making sure you&#39;re not a bot")
+        || lower_body.contains("making sure you're not a bot")
+    {
+        return true;
+    }
+    status == reqwest::StatusCode::ACCEPTED && content_type.contains("text/html")
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum OneOrMany<T> {
+    Many(Vec<T>),
+    One(T),
+}
+
+impl<T> OneOrMany<T> {
+    fn into_vec(self) -> Vec<T> {
+        match self {
+            Self::One(item) => vec![item],
+            Self::Many(items) => items,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StringOrNumber {
+    Str(String),
+    Int(i64),
+    Uint(u64),
+}
+
+impl StringOrNumber {
+    fn into_string(self) -> String {
+        match self {
+            Self::Str(s) => s,
+            Self::Int(n) => n.to_string(),
+            Self::Uint(n) => n.to_string(),
+        }
     }
 }
 
@@ -85,7 +158,7 @@ struct RawDblpResult {
 
 #[derive(Debug, Deserialize)]
 struct RawDblpHits {
-    hit: Option<Vec<RawDblpHit>>,
+    hit: Option<OneOrMany<RawDblpHit>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,60 +168,91 @@ struct RawDblpHit {
 
 #[derive(Debug, Deserialize)]
 struct RawDblpInfo {
-    title: Option<String>,
-    venue: Option<String>,
-    year: Option<String>,
-    doi: Option<String>,
-    url: Option<String>,
+    title: Option<OneOrMany<String>>,
+    venue: Option<OneOrMany<String>>,
+    year: Option<StringOrNumber>,
+    doi: Option<OneOrMany<String>>,
+    url: Option<OneOrMany<String>>,
     authors: Option<RawDblpAuthors>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawDblpAuthors {
-    author: Option<RawDblpAuthorField>,
+    author: Option<OneOrMany<RawDblpAuthorItem>>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
-enum RawDblpAuthorField {
-    One(RawDblpAuthor),
-    Many(Vec<RawDblpAuthor>),
+enum RawDblpAuthorItem {
+    Text(String),
+    Obj { text: Option<String> },
 }
 
-#[derive(Debug, Deserialize)]
-struct RawDblpAuthor {
-    text: Option<String>,
+impl RawDblpAuthorItem {
+    fn into_text(self) -> Option<String> {
+        match self {
+            Self::Text(s) => Some(s),
+            Self::Obj { text } => text,
+        }
+    }
 }
 
 fn convert_info(info: RawDblpInfo) -> PaperHit {
     let authors: Vec<String> = info
         .authors
         .and_then(|a| a.author)
-        .map(|field| match field {
-            RawDblpAuthorField::One(a) => a.text.into_iter().map(decode_html_entities).collect(),
-            RawDblpAuthorField::Many(v) => v
+        .map(|field| {
+            field
+                .into_vec()
                 .into_iter()
-                .filter_map(|a| a.text)
+                .filter_map(RawDblpAuthorItem::into_text)
                 .map(decode_html_entities)
-                .collect(),
+                .collect()
         })
         .unwrap_or_default();
+
+    let title = info
+        .title
+        .and_then(|t| t.into_vec().into_iter().find(|s| !s.trim().is_empty()))
+        .map(decode_html_entities)
+        .unwrap_or_default();
+
+    let venue = info.venue.and_then(|v| {
+        let parts: Vec<String> = v
+            .into_vec()
+            .into_iter()
+            .map(decode_html_entities)
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(", "))
+        }
+    });
+
+    let doi = info
+        .doi
+        .and_then(|d| d.into_vec().into_iter().find(|s| !s.trim().is_empty()));
+    let url = info
+        .url
+        .and_then(|u| u.into_vec().into_iter().find(|s| !s.trim().is_empty()));
 
     PaperHit {
         hit_id: None,
         truncation: None,
         source: PaperSource::Dblp,
-        title: info.title.map(decode_html_entities).unwrap_or_default(),
+        title,
         authors,
-        year: info.year,
-        doi: info.doi,
+        year: info.year.map(StringOrNumber::into_string),
+        doi,
         arxiv_id: None,
         pmid: None,
         abstract_note: None,
-        url: info.url,
+        url,
         pdf_url: None,
         oa_pdf_url: None,
-        venue: info.venue.map(decode_html_entities),
+        venue,
         citation_count: None,
         cache: None,
         relevance_score: None,
@@ -294,5 +398,89 @@ mod tests {
             matches!(err, ZoteroMcpError::Http(_) | ZoteroMcpError::Serde(_)),
             "expected decode error, got {err:?}"
         );
+    }
+
+    #[test]
+    fn convert_info_handles_array_venue_string_authors_and_numeric_year() {
+        let json = serde_json::json!({
+            "title": "Flexible DBLP Entry",
+            "venue": ["CoRR", "ICLR"],
+            "year": 2025,
+            "doi": ["10.1/a", "10.1/b"],
+            "url": "https://dblp.org/rec/flex",
+            "authors": {
+                "author": ["Alice Smith", {"@pid": "2", "text": "Bob Jones"}]
+            }
+        });
+        let info: RawDblpInfo = serde_json::from_value(json).unwrap();
+        let hit = convert_info(info);
+        assert_eq!(hit.title, "Flexible DBLP Entry");
+        assert_eq!(hit.venue.as_deref(), Some("CoRR, ICLR"));
+        assert_eq!(hit.year.as_deref(), Some("2025"));
+        assert_eq!(hit.doi.as_deref(), Some("10.1/a"));
+        assert_eq!(hit.authors, vec!["Alice Smith", "Bob Jones"]);
+    }
+
+    #[tokio::test]
+    async fn search_handles_single_hit_object() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let body = serde_json::json!({
+            "result": {
+                "hits": {
+                    "hit": {
+                        "info": {
+                            "title": "Single Hit Paper",
+                            "venue": ["NeurIPS"],
+                            "year": "2024",
+                            "authors": {"author": "Solo Author"}
+                        }
+                    }
+                }
+            }
+        });
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+
+        let client = DblpClient::new(Some(&server.uri()));
+        let hits = client.search("solo", 5).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Single Hit Paper");
+        assert_eq!(hits[0].venue.as_deref(), Some("NeurIPS"));
+        assert_eq!(hits[0].authors, vec!["Solo Author"]);
+    }
+
+    #[tokio::test]
+    async fn search_reports_anubis_bot_challenge_cleanly() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(202).set_body_raw(
+                    b"<!doctype html><title>Making sure you&#39;re not a bot!</title><script id=\"anubis_challenge\">{}</script>".to_vec(),
+                    "text/html; charset=utf-8",
+                ),
+            )
+            .mount(&server)
+            .await;
+
+        let client = DblpClient::new(Some(&server.uri()));
+        let err = client.search("attention", 5).await.unwrap_err();
+        match err {
+            ZoteroMcpError::Api { status, message } => {
+                assert_eq!(status, 202);
+                assert!(
+                    message.contains("anti-bot challenge"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected Api error for bot challenge, got {other:?}"),
+        }
     }
 }

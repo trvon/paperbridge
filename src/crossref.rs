@@ -153,11 +153,19 @@ struct RawCrossrefMessage {
     published_print: Option<RawDateField>,
     #[serde(rename = "published-online")]
     published_online: Option<RawDateField>,
+    issued: Option<RawDateField>,
+    volume: Option<String>,
+    issue: Option<String>,
+    page: Option<String>,
+    #[serde(rename = "article-number")]
+    article_number: Option<String>,
     #[serde(rename = "abstract")]
     abstract_text: Option<String>,
     #[serde(rename = "URL")]
     url: Option<String>,
     publisher: Option<String>,
+    #[serde(rename = "publisher-location")]
+    publisher_location: Option<String>,
     #[serde(rename = "type")]
     work_type: Option<String>,
     resource: Option<RawResource>,
@@ -217,9 +225,19 @@ fn convert_message(doi_input: &str, msg: RawCrossrefMessage) -> CrossrefWork {
         .collect();
 
     let year = extract_year(msg.published_print.as_ref())
-        .or_else(|| extract_year(msg.published_online.as_ref()));
+        .or_else(|| extract_year(msg.published_online.as_ref()))
+        .or_else(|| extract_year(msg.issued.as_ref()));
 
-    let journal = msg.container_title.and_then(|v| v.into_iter().next());
+    let container_title = msg
+        .container_title
+        .and_then(|v| v.into_iter().find(|s| !s.trim().is_empty()))
+        .map(|s| s.trim().to_string());
+    let booktitle = if is_booktitle_work_type(msg.work_type.as_deref()) {
+        container_title.clone()
+    } else {
+        None
+    };
+    let journal = container_title.clone();
 
     let abstract_note = msg.abstract_text.map(|s| strip_xml_tags(&s));
 
@@ -229,13 +247,20 @@ fn convert_message(doi_input: &str, msg: RawCrossrefMessage) -> CrossrefWork {
         authors,
         year,
         journal,
+        container_title,
+        booktitle,
+        volume: non_empty_trimmed(msg.volume),
+        issue: non_empty_trimmed(msg.issue),
+        page: non_empty_trimmed(msg.page),
+        article_number: non_empty_trimmed(msg.article_number),
         abstract_note,
         url: msg.url,
         resource_url: msg
             .resource
             .and_then(|resource| resource.primary)
             .and_then(|link| link.url),
-        publisher: msg.publisher,
+        publisher: non_empty_trimmed(msg.publisher),
+        publisher_location: non_empty_trimmed(msg.publisher_location),
         item_type: msg.work_type,
         oa_pdf_url: None,
         notices: convert_notices(msg.updated_by),
@@ -243,6 +268,249 @@ fn convert_message(doi_input: &str, msg: RawCrossrefMessage) -> CrossrefWork {
         notices_checked: Vec::new(),
         notices_failed: Vec::new(),
     }
+}
+
+fn non_empty_trimmed(value: Option<String>) -> Option<String> {
+    value.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
+fn is_booktitle_work_type(work_type: Option<&str>) -> bool {
+    matches!(
+        work_type,
+        Some(
+            "proceedings-article"
+                | "book-chapter"
+                | "book-section"
+                | "book-part"
+                | "reference-entry"
+                | "proceedings"
+                | "edited-book"
+        )
+    )
+}
+
+/// Format a resolved `CrossrefWork` as a deterministic BibTeX entry.
+pub fn format_bibtex(work: &CrossrefWork) -> String {
+    let entry_type = match work.item_type.as_deref() {
+        Some("journal-article") => "article",
+        Some("proceedings-article") => "inproceedings",
+        Some("book-chapter" | "book-section" | "book-part" | "reference-entry") => "incollection",
+        Some("book" | "monograph" | "edited-book" | "reference-book" | "proceedings") => "book",
+        Some("dissertation") => "phdthesis",
+        Some("report" | "report-component") => "techreport",
+        _ => "misc",
+    };
+
+    let cite_key = build_bibtex_key(work);
+    let mut fields: Vec<(&str, String)> = Vec::new();
+
+    if !work.authors.is_empty() {
+        let joined = work
+            .authors
+            .iter()
+            .filter(|a| !a.trim().is_empty())
+            .map(|a| escape_bibtex(a.trim()))
+            .collect::<Vec<_>>()
+            .join(" and ");
+        if !joined.is_empty() {
+            fields.push(("author", joined));
+        }
+    }
+    if let Some(title) = work
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        fields.push(("title", format!("{{{}}}", escape_bibtex(title))));
+    }
+
+    let venue = work
+        .booktitle
+        .as_deref()
+        .or(work.container_title.as_deref())
+        .or(work.journal.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(venue) = venue {
+        let venue_field = match entry_type {
+            "inproceedings" | "incollection" => "booktitle",
+            "article" => "journal",
+            _ => {
+                if work.booktitle.is_some() {
+                    "booktitle"
+                } else {
+                    "journal"
+                }
+            }
+        };
+        fields.push((venue_field, escape_bibtex(venue)));
+    }
+
+    if let Some(year) = work
+        .year
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        fields.push(("year", escape_bibtex(year)));
+    }
+    if let Some(volume) = work
+        .volume
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        fields.push(("volume", escape_bibtex(volume)));
+    }
+    if let Some(issue) = work
+        .issue
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        fields.push(("number", escape_bibtex(issue)));
+    }
+    if let Some(page) = work
+        .page
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        fields.push(("pages", escape_bibtex(&normalize_bibtex_pages(page))));
+    }
+    if let Some(articleno) = work
+        .article_number
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        fields.push(("articleno", escape_bibtex(articleno)));
+    }
+    if let Some(publisher) = work
+        .publisher
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        fields.push(("publisher", escape_bibtex(publisher)));
+    }
+    if let Some(address) = work
+        .publisher_location
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        fields.push(("address", escape_bibtex(address)));
+    }
+    if !work.doi.trim().is_empty() {
+        fields.push(("doi", escape_bibtex(work.doi.trim())));
+    }
+    if let Some(url) = work.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        fields.push(("url", escape_bibtex(url)));
+    }
+
+    let mut out = format!("@{entry_type}{{{cite_key},\n");
+    for (idx, (key, value)) in fields.iter().enumerate() {
+        let comma = if idx + 1 < fields.len() { "," } else { "" };
+        out.push_str(&format!("  {key} = {{{value}}}{comma}\n"));
+    }
+    out.push('}');
+    out
+}
+
+fn build_bibtex_key(work: &CrossrefWork) -> String {
+    let author_part = work
+        .authors
+        .first()
+        .and_then(|a| {
+            let family = a.split(',').next().unwrap_or(a);
+            let token: String = family
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            (!token.is_empty()).then_some(token)
+        })
+        .unwrap_or_else(|| "work".to_string());
+
+    let year_part = work
+        .year
+        .as_deref()
+        .map(|y| {
+            y.chars()
+                .filter(|c| c.is_ascii_digit())
+                .take(4)
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+
+    const STOPWORDS: &[&str] = &[
+        "a", "an", "the", "on", "of", "in", "for", "to", "with", "and",
+    ];
+    let title_part = work
+        .title
+        .as_deref()
+        .and_then(|t| {
+            t.split(|c: char| !c.is_ascii_alphanumeric())
+                .map(|w| w.to_ascii_lowercase())
+                .find(|w| w.len() >= 2 && !STOPWORDS.contains(&w.as_str()))
+        })
+        .unwrap_or_default();
+
+    let combined = format!("{author_part}{year_part}{title_part}");
+    if combined == "work" {
+        let doi_slug: String = work
+            .doi
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .take(24)
+            .collect();
+        if doi_slug.is_empty() {
+            "work".to_string()
+        } else {
+            format!("doi{doi_slug}")
+        }
+    } else {
+        combined
+    }
+}
+
+fn normalize_bibtex_pages(page: &str) -> String {
+    if page.contains("--") {
+        return page.to_string();
+    }
+    if let Some((start, end)) = page.split_once('-')
+        && !start.is_empty()
+        && !end.is_empty()
+        && !end.contains('-')
+    {
+        return format!("{}--{}", start.trim(), end.trim());
+    }
+    page.to_string()
+}
+
+fn escape_bibtex(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("\\&"),
+            '%' => out.push_str("\\%"),
+            '#' => out.push_str("\\#"),
+            '$' => out.push_str("\\$"),
+            '_' => out.push_str("\\_"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Upper bound on notices per work; they bypass the `open_paper` metadata budget.
@@ -984,5 +1252,104 @@ mod tests {
         let client = CrossrefClient::new(Some("http://127.0.0.1:9"));
         let err = client.resolve_doi("https://example.com/10.1/x").await;
         assert!(matches!(err, Err(ZoteroMcpError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn convert_message_extracts_bibliographic_fields_and_formats_acm_bibtex() {
+        let raw: RawCrossrefResponse = serde_json::from_value(serde_json::json!({
+            "message": {
+                "DOI": "10.1145/3460120.3484766",
+                "type": "proceedings-article",
+                "title": ["Security Analysis of Modern Protocols"],
+                "author": [
+                    {"given": "Ada", "family": "Lovelace"},
+                    {"given": "Alan", "family": "Turing"}
+                ],
+                "container-title": ["Proceedings of the 2021 ACM SIGSAC Conference on Computer and Communications Security"],
+                "issued": {"date-parts": [[2021, 11, 12]]},
+                "volume": "14",
+                "issue": "2",
+                "page": "123-145",
+                "article-number": "42",
+                "publisher": "ACM",
+                "publisher-location": "New York, NY, USA",
+                "URL": "https://doi.org/10.1145/3460120.3484766"
+            }
+        }))
+        .unwrap();
+
+        let work = convert_message("10.1145/3460120.3484766", raw.message);
+        assert_eq!(work.year.as_deref(), Some("2021"));
+        assert_eq!(work.volume.as_deref(), Some("14"));
+        assert_eq!(work.issue.as_deref(), Some("2"));
+        assert_eq!(work.page.as_deref(), Some("123-145"));
+        assert_eq!(work.article_number.as_deref(), Some("42"));
+        assert_eq!(
+            work.container_title.as_deref(),
+            Some(
+                "Proceedings of the 2021 ACM SIGSAC Conference on Computer and Communications Security"
+            )
+        );
+        assert_eq!(work.booktitle, work.container_title);
+        assert_eq!(
+            work.publisher_location.as_deref(),
+            Some("New York, NY, USA")
+        );
+
+        let json = serde_json::to_value(&work).unwrap();
+        assert_eq!(json["volume"], "14");
+        assert_eq!(json["issue"], "2");
+        assert_eq!(json["page"], "123-145");
+        assert_eq!(json["article_number"], "42");
+        assert_eq!(json["publisher_location"], "New York, NY, USA");
+        assert_eq!(json["booktitle"], work.booktitle.as_deref().unwrap());
+        assert_eq!(
+            json["container_title"],
+            work.container_title.as_deref().unwrap()
+        );
+
+        let bib = format_bibtex(&work);
+        assert!(bib.starts_with("@inproceedings{lovelace2021security,\n"));
+        assert!(bib.contains("  author = {Lovelace, Ada and Turing, Alan},\n"));
+        assert!(bib.contains("  title = {{Security Analysis of Modern Protocols}},\n"));
+        assert!(bib.contains("  booktitle = {Proceedings of the 2021 ACM SIGSAC Conference on Computer and Communications Security},\n"));
+        assert!(bib.contains("  year = {2021},\n"));
+        assert!(bib.contains("  volume = {14},\n"));
+        assert!(bib.contains("  number = {2},\n"));
+        assert!(bib.contains("  pages = {123--145},\n"));
+        assert!(bib.contains("  articleno = {42},\n"));
+        assert!(bib.contains("  publisher = {ACM},\n"));
+        assert!(bib.contains("  address = {New York, NY, USA},\n"));
+        assert!(bib.contains("  doi = {10.1145/3460120.3484766},\n"));
+    }
+
+    #[test]
+    fn journal_article_omits_booktitle_and_formats_article_bibtex() {
+        let raw: RawCrossrefResponse = serde_json::from_value(serde_json::json!({
+            "message": {
+                "DOI": "10.1038/nature12373",
+                "type": "journal-article",
+                "title": ["Quantum & Classical Systems"],
+                "author": [{"given": "Grace", "family": "Hopper"}],
+                "container-title": ["Nature"],
+                "published-print": {"date-parts": [[2013]]},
+                "volume": "500",
+                "issue": "7460",
+                "page": "10-15",
+                "publisher": "Springer Nature"
+            }
+        }))
+        .unwrap();
+
+        let work = convert_message("10.1038/nature12373", raw.message);
+        assert_eq!(work.journal.as_deref(), Some("Nature"));
+        assert_eq!(work.container_title.as_deref(), Some("Nature"));
+        assert_eq!(work.booktitle, None);
+
+        let bib = format_bibtex(&work);
+        assert!(bib.starts_with("@article{hopper2013quantum,\n"));
+        assert!(bib.contains("  title = {{Quantum \\& Classical Systems}},\n"));
+        assert!(bib.contains("  journal = {Nature},\n"));
+        assert!(!bib.contains("booktitle ="));
     }
 }
