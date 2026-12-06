@@ -35,6 +35,8 @@ pub struct PageAnchoredSnippet {
 pub struct PaperSnippetResult {
     pub item_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paper_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
@@ -129,7 +131,7 @@ pub async fn extract_raw_pdftotext_pages(pdf_path: &Path) -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let text = String::from_utf8(output.stdout).ok()?;
     if text.trim().is_empty() {
         return None;
     }
@@ -139,6 +141,7 @@ pub async fn extract_raw_pdftotext_pages(pdf_path: &Path) -> Option<String> {
 /// Extract page-anchored verbatim snippets from pre-split pages.
 pub fn extract_snippets(
     item_key: &str,
+    paper_id: Option<String>,
     attachment_key: Option<String>,
     pages: &[String],
     page_anchor_kind: PageAnchorKind,
@@ -171,9 +174,8 @@ pub fn extract_snippets(
         let page_text = pages
             .get((page_num - 1) as usize)
             .map(String::as_str)
-            .unwrap_or("")
-            .trim();
-        let snippets = if page_text.is_empty() {
+            .unwrap_or("");
+        let snippets = if page_text.trim().is_empty() {
             Vec::new()
         } else {
             vec![PageAnchoredSnippet {
@@ -186,6 +188,7 @@ pub fn extract_snippets(
         let count = snippets.len();
         return Ok(PaperSnippetResult {
             item_key: item_key.to_string(),
+            paper_id,
             attachment_key,
             query: None,
             page_filter: Some(page_num),
@@ -230,6 +233,7 @@ pub fn extract_snippets(
 
     Ok(PaperSnippetResult {
         item_key: item_key.to_string(),
+        paper_id,
         attachment_key,
         query: Some(needle.to_string()),
         page_filter: opts.page,
@@ -314,16 +318,13 @@ fn slice_verbatim_context(
             .map_or(0, |(idx, _)| idx)
     };
 
-    let end_byte = if context_chars == 0 {
-        match_end
-    } else {
-        suffix
-            .char_indices()
-            .nth(context_chars)
-            .map_or(text.len(), |(idx, _)| match_end + idx)
-    };
+    let end_byte = suffix
+        .char_indices()
+        .take(context_chars)
+        .last()
+        .map_or(match_end, |(idx, ch)| match_end + idx + ch.len_utf8());
 
-    text[start_byte..end_byte].trim().to_string()
+    text[start_byte..end_byte].to_string()
 }
 
 #[cfg(test)]
@@ -339,6 +340,7 @@ mod tests {
 
         let result = extract_snippets(
             "ITEM1",
+            None,
             Some("ATT1".to_string()),
             &pages,
             kind,
@@ -368,13 +370,13 @@ mod tests {
 
     #[test]
     fn page_filter_and_page_only_mode_work() {
-        let raw =
-            "First page body.\u{000c}Second page target phrase.\u{000c}Third page target phrase.";
+        let raw = "  First page body.\n\u{000c}Second page target phrase.\u{000c}Third page target phrase.";
         let (pages, kind) = split_into_pages(raw, None, false);
         assert_eq!(kind, PageAnchorKind::FulltextFormFeed);
 
         let filtered = extract_snippets(
             "ITEM2",
+            None,
             None,
             &pages,
             kind,
@@ -391,6 +393,7 @@ mod tests {
         let page_only = extract_snippets(
             "ITEM2",
             None,
+            None,
             &pages,
             kind,
             &SnippetQueryOptions {
@@ -402,7 +405,58 @@ mod tests {
         .unwrap();
         assert_eq!(page_only.snippets.len(), 1);
         assert_eq!(page_only.snippets[0].page, 1);
-        assert_eq!(page_only.snippets[0].snippet, "First page body.");
+        assert_eq!(page_only.snippets[0].snippet, "  First page body.\n");
+    }
+
+    #[test]
+    fn context_chars_bounds_and_preserves_verbatim_whitespace() {
+        let page = "  abMATCHcd  ";
+        let (pages, kind) = split_into_pages(page, None, false);
+
+        let zero = extract_snippets(
+            "ITEM",
+            None,
+            None,
+            &pages,
+            kind,
+            &SnippetQueryOptions {
+                query: Some("MATCH".to_string()),
+                context_chars: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(zero.snippets[0].snippet, "MATCH");
+
+        let one = extract_snippets(
+            "ITEM",
+            None,
+            None,
+            &pages,
+            kind,
+            &SnippetQueryOptions {
+                query: Some("MATCH".to_string()),
+                context_chars: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(one.snippets[0].snippet, "bMATCHc");
+
+        let four = extract_snippets(
+            "ITEM",
+            None,
+            None,
+            &pages,
+            kind,
+            &SnippetQueryOptions {
+                query: Some("MATCH".to_string()),
+                context_chars: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(four.snippets[0].snippet, "  abMATCHcd  ");
     }
 
     #[test]
@@ -410,6 +464,7 @@ mod tests {
         let (pages, kind) = split_into_pages("Only one page", None, false);
         let err = extract_snippets(
             "ITEM3",
+            None,
             None,
             &pages,
             kind,
@@ -434,6 +489,7 @@ mod tests {
 
         let result = extract_snippets(
             "ITEM4",
+            None,
             None,
             &pages,
             kind,

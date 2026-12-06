@@ -247,9 +247,12 @@ fn sanitize_slug(input: &str) -> String {
 fn sanitize_meta_value(input: &str) -> String {
     input
         .chars()
-        .map(|c| match c {
-            ',' | '\n' | '\r' | '=' => ' ',
-            other => other,
+        .map(|c| {
+            if c.is_control() || matches!(c, ',' | '=') {
+                ' '
+            } else {
+                c
+            }
         })
         .collect::<String>()
         .split_whitespace()
@@ -348,5 +351,12 @@ mod tests {
             .to_string();
         assert!(err.contains("--log-yams"));
         assert!(err.contains("--audit-jsonl"));
+    }
+
+    #[test]
+    fn sanitize_meta_value_strips_all_control_characters() {
+        let cleaned = sanitize_meta_value("foo\tbar\x00baz\x1b=1,2\n3");
+        assert_eq!(cleaned, "foo bar baz 1 2 3");
+        assert!(!cleaned.chars().any(char::is_control));
     }
 }

@@ -1374,15 +1374,21 @@ impl PaperbridgeService {
         attachment_key: Option<&str>,
         opts: paper::snippet::SnippetQueryOptions,
     ) -> Result<paper::snippet::PaperSnippetResult> {
-        if attachment_key.is_none()
-            && let Some(api) = &self.paperseed
+        if let Some(api) = &self.paperseed
             && let Ok(cached) = api.get_cached_paper(item_key)
         {
+            if attachment_key.is_some() {
+                return Err(ZoteroMcpError::InvalidInput(format!(
+                    "cached paper '{item_key}' does not support --attachment (attachment overrides apply only to Zotero library items).\nTry:\n  paperbridge papers query --key {item_key} --snippet <TEXT>"
+                )));
+            }
             let pdf_path = std::path::Path::new(&cached.stored_path);
-            if pdf_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+            let is_pdf = cached.mime.eq_ignore_ascii_case("application/pdf")
+                || pdf_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+            if is_pdf
                 && pdf_path.is_file()
                 && let Some(raw) = paper::snippet::extract_raw_pdftotext_pages(pdf_path).await
             {
@@ -1390,6 +1396,7 @@ impl PaperbridgeService {
                 return paper::snippet::extract_snippets(
                     item_key,
                     Some(cached.paper_id),
+                    None,
                     &pages,
                     kind,
                     &opts,
@@ -1404,6 +1411,7 @@ impl PaperbridgeService {
             return paper::snippet::extract_snippets(
                 item_key,
                 Some(cached.paper_id),
+                None,
                 &pages,
                 kind,
                 &opts,
@@ -1421,16 +1429,22 @@ impl PaperbridgeService {
 
         if let Some(path_str) = selected_attachment.path.as_deref() {
             let pdf_path = std::path::Path::new(path_str);
-            if pdf_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+            let is_pdf = selected_attachment
+                .content_type
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("application/pdf"))
+                || pdf_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+            if is_pdf
                 && pdf_path.is_file()
                 && let Some(raw) = paper::snippet::extract_raw_pdftotext_pages(pdf_path).await
             {
                 let (pages, kind) = paper::snippet::split_into_pages(&raw, None, true);
                 return paper::snippet::extract_snippets(
                     item_key,
+                    None,
                     Some(selected_attachment.key.clone()),
                     &pages,
                     kind,
@@ -1450,6 +1464,7 @@ impl PaperbridgeService {
         );
         paper::snippet::extract_snippets(
             item_key,
+            None,
             Some(selected_attachment.key.clone()),
             &pages,
             kind,
