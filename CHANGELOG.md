@@ -47,6 +47,19 @@
 
 * Bump `quick-xml` to 0.41 (RUSTSEC-2026-0194 / 0195)
 
+## [2.5.0](https://github.com/trvon/paperbridge/compare/v2.4.0...v2.5.0) (2026-12-06)
+
+
+### Features
+
+* **papers:** enrich resolve-doi + bibtex, harden dblp, add search audit & verbatim snippets ([7a51091](https://github.com/trvon/paperbridge/commit/7a51091db2a4de5947209daeaff8251e042c34d5))
+* **papers:** enrich resolve-doi + bibtex, harden dblp, add search audit & verbatim snippets ([b89090a](https://github.com/trvon/paperbridge/commit/b89090a9526ae5c341894b107b1834bd5da3777e))
+
+
+### Bug Fixes
+
+* **review:** address Copilot review feedback on audit metadata and verbatim snippets ([2d73a01](https://github.com/trvon/paperbridge/commit/2d73a01bf109e57d15372213690021fc707d1b93))
+
 ## [2.4.0](https://github.com/trvon/paperbridge/compare/v2.3.0...v2.4.0) (2026-11-23)
 
 
