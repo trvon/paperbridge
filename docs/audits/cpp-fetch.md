@@ -108,7 +108,7 @@ paper, and the result has no page text. Exceptions:
   error with a recovery action.
 
 Not done: a live publisher, gateway or identity provider; a headed or signed-in
-browser; Linux; two servers using one browser; batches.
+browser; Linux; two servers using one browser.
 
 Since the [CLI cleanup](cpp-cli.md) a fetched paper is also added to the search
 index, so `paperbridge-fts.sqlite3` can appear after a fetch.

@@ -43,9 +43,9 @@ std::string joined(const std::vector<std::string>& words) {
 }
 
 Choice describe(const CLI::Option& option) {
-    static const std::set<std::string, std::less<>> files{"file",        "metadata",    "output",
-                                                          "corpus",      "audit-jsonl", "key-file",
-                                                          "binary-path", "profile-dir", "chrome"};
+    static const std::set<std::string, std::less<>> files{
+        "file",        "metadata",    "output", "corpus",   "audit-jsonl", "key-file",
+        "binary-path", "profile-dir", "chrome", "doi-file", "out",         "browser"};
     Choice choice{{},
                   option.get_positional() ? option.get_name(true) : "",
                   option.get_description(),

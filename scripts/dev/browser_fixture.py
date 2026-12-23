@@ -380,27 +380,33 @@ def real_chrome(web, binary):
         both.write_bytes((home / "key").read_bytes() + (home / "cert").read_bytes())
         with listen(web, both) as secure, listen(web) as plain:
             rules = f"MAP *:443 127.0.0.1:{secure},MAP *:80 127.0.0.1:{plain}"
+            words = [
+                *LOCAL_ONLY,
+                binary,
+                # The outer sandbox stays; Chromium cannot nest its own inside it.
+                "--no-sandbox",
+                # HOME is temporary and has no keychain, so macOS would show a dialog.
+                "--use-mock-keychain",
+                # Chrome copies itself for every start into a folder that the user's own
+                # Chrome shares. A killed Chrome never removes its copy.
+                "--disable-features=MacAppCodeSignClone",
+                "--password-store=basic",
+                "--disable-background-networking",
+                "--ignore-certificate-errors",
+                "--host-resolver-rules=" + rules,
+            ]
             process = subprocess.Popen(
                 [
-                    *LOCAL_ONLY,
-                    binary,
+                    *words,
                     "--headless=new",
-                    # The outer sandbox stays; Chromium cannot nest its own inside it.
-                    "--no-sandbox",
                     "--remote-debugging-port=0",
                     "--no-first-run",
-                    # HOME is temporary and has no keychain, so macOS would show a dialog.
-                    "--use-mock-keychain",
-                    "--password-store=basic",
-                    "--disable-background-networking",
-                    "--ignore-certificate-errors",
-                    "--host-resolver-rules=" + rules,
                     f"--user-data-dir={home / 'profile'}",
                     "about:blank",
                 ],
                 env={"HOME": tmp, "PATH": "/usr/bin:/bin", "TMPDIR": tmp},
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=(home / "log").open("wb"),
                 start_new_session=True,
             )
             try:
@@ -411,7 +417,14 @@ def real_chrome(web, binary):
                     if process.poll() is not None:
                         raise RuntimeError("Chromium did not start")
                     time.sleep(0.1)
-                yield RealChrome(int(ready.read_text().split()[0]))
+                if not ready.exists():
+                    raise RuntimeError(
+                        "Chromium is not ready after 20 s: "
+                        + (home / "log").read_text(errors="replace")[-1500:]
+                    )
+                chrome = RealChrome(int(ready.read_text().split()[0]))
+                chrome.words = words  # Starts another one like it.
+                yield chrome
             finally:
                 # The profile is disposable, and a clean exit takes seconds.
                 os.killpg(process.pid, signal.SIGKILL)

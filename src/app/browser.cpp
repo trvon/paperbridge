@@ -150,7 +150,7 @@ Outcome<pid_t> launch(std::vector<std::string> words) {
     posix_spawnattr_destroy(&attributes);
     if (error)
         return std::unexpected(
-            Failure{"browser_not_found", "Could not start this program. Check --chrome."});
+            Failure{"browser_not_found", "Could not start this program. Check its path."});
     return pid;
 }
 
@@ -196,6 +196,26 @@ Outcome<Json> countCookies(DevTools& tools, const std::string& host) {
     return result;
 }
 } // namespace
+
+Outcome<void> openPage(const std::string& url, const std::string& program) {
+#ifdef __APPLE__
+    const std::string standard = "/usr/bin/open";
+#else
+    const std::string standard = "xdg-open";
+#endif
+    const auto child = launch({program.empty() ? standard : program, url});
+    if (!child)
+        return std::unexpected(child.error());
+    // An opener ends at once. A browser started directly may run on.
+    int status = 0;
+    for (const auto deadline = Clock::now() + 2s; Clock::now() < deadline;
+         std::this_thread::sleep_for(20ms))
+        if (waitpid(*child, &status, WNOHANG) == *child)
+            return status == 0 ? Outcome<void>{}
+                               : std::unexpected(Failure{"browser_failed",
+                                                         "The browser could not open the link."});
+    return {};
+}
 
 Outcome<Json> startBrowser(const BrowserRequest& request) try {
     const auto session = prepare(request);

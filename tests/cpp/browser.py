@@ -241,7 +241,12 @@ class RealChrome(Case):
         self.addCleanup(self.site.shutdown)
         # A temporary home has no keychain, so macOS would show a dialog.
         words = [*fixture.LOCAL_ONLY] if sys.platform == "darwin" else []
-        words += [fixture.test_browser(), "--no-sandbox", "--use-mock-keychain"]
+        words += [
+            fixture.test_browser(),
+            "--no-sandbox",
+            "--use-mock-keychain",
+            "--disable-features=MacAppCodeSignClone",
+        ]
         words += ["--password-store=basic", "--disable-background-networking"]
         quoted = " ".join("'" + word.replace("'", "'\\''") + "'" for word in words)
         self.program = self.script(f'exec {quoted} "$@"\n')

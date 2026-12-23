@@ -159,8 +159,18 @@ paperbridge papers fetch 10.1145/3460120.3484766
 paperbridge browser stop        # closes it cleanly, so the sign-in is kept
 ```
 
-`access` prints the best link and does not open it. `fetch` stores the PDF. It uses the
-Chrome from `browser start`, where the **user** signed in. All but `access` need
+```bash
+paperbridge papers fetch --doi-file dois.txt --json         # one DOI per line, one result per line
+paperbridge papers fetch 10.1145/3460120.3484766 --out pdfs # also save the PDF
+paperbridge papers fetch --doi-file dois.txt --launch-browser --headless
+```
+
+`--launch-browser` starts Chrome if none answers and closes it afterwards. A list pauses 5 s
+between papers (`--delay-secs`) and skips papers that are stored. `--no-ingest` only saves the PDF.
+
+`access` prints the best link. With `--open` it also opens it in the user's browser: only do
+that when the user asks. `fetch` stores the PDF. It uses the Chrome from `browser start`,
+where the **user** signed in. All but `access` need
 `allow_browser`. Always start this profile with `browser start`. Started any other way, Chrome
 forgets the sign-in.
 
@@ -168,7 +178,7 @@ forgets the sign-in.
 - `auth_required`: ask the user to sign in in the tab that was left open, then run it once more.
 - `not_entitled` or `no_pdf`: the library has no access. Report it and stop.
 - `gateway_menu`: the proxy did not recognize the address. Signing in again does not help.
-- Fetch one paper at a time.
+- Run one fetch at a time. Use `--doi-file` for several papers.
 
 ## Zotero
 

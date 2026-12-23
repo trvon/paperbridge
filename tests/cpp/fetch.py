@@ -5,6 +5,8 @@ import importlib
 import json
 import os
 import queue
+import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -12,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -175,6 +178,130 @@ class Scenarios:
         while (pages := self.chrome.open_pages()) and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertEqual(pages, [])
+
+    def command(self, *args, code=0, url=None):
+        """papers fetch. Returns one result per line, and what it says on stderr."""
+        words = [BINARY, "papers", "fetch", *args, "--json"]
+        if "--cdp-url" not in args:
+            words += ["--cdp-url", url or self.chrome.url]
+        done = subprocess.run(
+            words,
+            cwd=self.home,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=False,
+        )
+        self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+        return [json.loads(line) for line in done.stdout.splitlines()], done.stderr
+
+    def article(self, doi, pdf=PDF):
+        self.web.works[doi] = work(doi)
+        link = f"https://doi.org/files/{doi}.pdf"
+        meta = f'<title>x</title><meta name="citation_pdf_url" content="{link}">'
+        self.web.html("https://doi.org/" + doi, meta)
+        self.web.pdf(link, pdf)
+
+    def test_a_list(self):
+        self.article("10.5555/one")
+        self.web.works["10.5555/two"] = work("10.5555/two")
+        self.web.html("https://doi.org/10.5555/two", "<title>x</title>No link.")
+        dois = "# papers\n 10.5555/one\r\n\n10.5555/two\n10.5555/missing\nhttps://doi.org/10.5555/ONE\n"
+        (self.home / "dois").write_text(dois)
+        started = time.monotonic()
+        rows, _ = self.command("--doi-file", "dois", "--delay-secs", "1", code=1)
+        self.assertGreater(time.monotonic() - started, 2, "a pause after each tab")
+        self.assertEqual(
+            [(row["doi"], row["status"]) for row in rows],
+            [
+                ("10.5555/one", "ok"),
+                ("10.5555/two", "no_pdf"),
+                ("10.5555/missing", "failed"),
+            ],
+        )
+        self.assertEqual(len(self.papers()), 1)
+        self.closed()
+        (self.home / "dois").write_text("10.5555/one\n")
+        rows, _ = self.command("--doi-file", "dois")
+        self.assertTrue(rows[0]["cached"])
+
+    def test_a_copy_is_saved(self):
+        doi = "10.5555/a(b);1"
+        self.article(doi)
+        rows, _ = self.command(doi, "--no-ingest", "--out", "new/pdfs")
+        saved = self.home.resolve() / "new/pdfs/10.5555_a(b)_1.pdf"
+        self.assertEqual(Path(rows[0]["saved_path"]).resolve(), saved)
+        self.assertEqual(saved.read_bytes(), PDF)
+        self.expect(rows[0], ingested=False, status="ok")
+        self.assertEqual(self.papers(), [])
+        # Without --out it goes to the current directory.
+        self.command(doi, "--no-ingest")
+        self.assertEqual((self.home / saved.name).read_bytes(), PDF)
+        # Another file with the name stays, and the paper is still stored.
+        saved.write_text("mine")
+        rows, _ = self.command(doi, "--out", "new/pdfs", code=1)
+        self.expect(rows[0], status="failed", ingested=True)
+        self.assertEqual(saved.read_text(), "mine")
+        self.assertEqual(len(self.papers()), 1)
+        # The same for a stored paper, and the rest of a list goes on.
+        self.article("10.5555/other", PDF + b"%%EOF\n")
+        (self.home / "dois").write_text(f"{doi}\n10.5555/other\n")
+        listed = ("--doi-file", "dois", "--out", "new/pdfs", "--delay-secs", "1")
+        rows, _ = self.command(*listed, code=1)
+        self.assertEqual([row["status"] for row in rows], ["failed", "ok"])
+        rows, _ = self.command(doi, "--out", "stored")
+        self.assertTrue(rows[0]["cached"])
+        self.assertEqual((self.home / "stored" / saved.name).read_bytes(), PDF)
+
+    def test_a_list_asks_for_a_sign_in_once(self):
+        self.institution(resolver=False)
+        dois = ["10.5555/one", "10.5555/two"]
+        for doi in dois:
+            self.web.works[doi] = work(doi)
+            page_url = GATEWAY + "https://doi.org/" + doi
+            self.web.redirect(page_url, "https://login.microsoftonline.com/x/authorize")
+        self.web.html("https://login.microsoftonline.com/x/authorize", "Sign in")
+        (self.home / "dois").write_text("\n".join(dois))
+        rows, _ = self.command("--doi-file", "dois", "--delay-secs", "1", code=1)
+        self.assertEqual([row["status"] for row in rows], ["auth_required"] * 2)
+        self.assertIn("already asked", rows[1]["reason"])
+        self.assertEqual(len(self.chrome.open_pages()), 1)
+
+    def test_a_publisher_asks_once_without_a_gateway(self):
+        dois = ["10.5555/one", "10.5555/two", "10.5556/other"]
+        sign_in = "https://login.microsoftonline.com/x/authorize"
+        for doi in dois:
+            site = "b" if "other" in doi else "a"
+            self.web.works[doi] = work(doi, f"https://{site}.example.org/{doi}")
+            self.web.redirect("https://doi.org/" + doi, sign_in)
+        self.web.html(sign_in, "Sign in")
+        (self.home / "dois").write_text("\n".join(dois))
+        rows, _ = self.command("--doi-file", "dois", "--delay-secs", "1", code=1)
+        self.assertEqual([row["status"] for row in rows], ["auth_required"] * 3)
+        self.assertEqual(
+            ["already asked" in row["reason"] for row in rows], [False, True, False]
+        )
+        self.assertEqual(len(self.chrome.open_pages()), 2)
+
+    def test_ctrl_c_closes_the_tab(self):
+        self.article("10.5555/one")
+        slow = "https://doi.org/10.5555/one"
+        self.web.delay[slow] = 1.5
+        with subprocess.Popen(
+            [BINARY, "papers", "fetch", "10.5555/one", "--cdp-url", self.chrome.url],
+            cwd=self.home,
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as process:
+            while slow not in self.web.requests:
+                time.sleep(0.02)
+            process.send_signal(signal.SIGINT)
+            _, said = process.communicate(timeout=20)
+        self.assertEqual(process.returncode, 1)
+        self.assertIn(b"cancelled", said)
+        self.closed()
 
     def test_fetch_import_and_cache(self):
         self.web.works[DOI] = work()
@@ -526,6 +653,33 @@ class FakeBrowser(Scenarios, unittest.TestCase):
     def browser(self):
         return fixture.fake_chrome(self.web)
 
+    def test_wrong_options(self):
+        (self.home / "empty").write_text("# none\n")
+        (self.home / "two").write_text("10.5555/one\n10.5555/two\n")
+        for args, code in (
+            ((), 2),
+            ((DOI, "--doi-file", "two"), 2),
+            ((DOI, "--headless"), 2),
+            ((DOI, "--keep-browser"), 2),
+            (("--doi-file", "two", "--delay-secs", "0"), 2),
+            (("--doi-file", "empty"), 1),
+            (("--doi-file", "absent"), 1),
+        ):
+            with self.subTest(args):
+                self.assertEqual(self.command(*args, code=code)[0], [])
+        self.assertEqual(self.chrome.commands, [])
+        for doi in ("10.5555/one", "10.5555/two"):
+            self.web.works[doi] = work(doi)
+        rows, said = self.command("--doi-file", "two", url="http://127.0.0.1:1", code=1)
+        self.assertEqual([row["status"] for row in rows], ["failed"])
+        self.assertIn("Stopped", said)
+        before = len(self.web.requests)
+        rows, said = self.command(DOI, "--out", "two", code=1)
+        self.assertEqual((rows, len(self.web.requests)), ([], before))
+        self.assertIn("--out", said)
+        self.env["PAPERBRIDGE_ALLOW_BROWSER"] = "0"
+        self.assertIn("browser_disabled", self.command(DOI, "--force", code=1)[1])
+
     def test_split_messages(self):
         self.chrome.fragment = True
         self.web.works[DOI] = work()
@@ -703,6 +857,71 @@ class FakeBrowser(Scenarios, unittest.TestCase):
 class RealBrowser(Scenarios, unittest.TestCase):
     def browser(self):
         return fixture.real_chrome(self.web, fixture.test_browser())
+
+    def test_chrome_is_started_and_closed(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            url = f"http://127.0.0.1:{probe.getsockname()[1]}"
+        script = self.home / "chrome"
+        script.write_text(f'#!/bin/sh\nexec {shlex.join(self.chrome.words)} "$@"\n')
+        script.chmod(0o755)
+        start = ("--launch-browser", "--headless", "--chrome", str(script))
+        lock = self.home / "paperbridge/chrome-profile/SingletonLock"
+        stop = [BINARY, "browser", "stop", "--cdp-url", url]
+        # A failure must not leave a browser behind.
+        self.addCleanup(
+            subprocess.run, stop, env=self.env, capture_output=True, timeout=30
+        )
+        self.article(DOI)
+        rows, said = self.command(DOI, *start, url=url)
+        self.expect(rows[0], status="ok", ingested=True)
+        self.assertEqual((said, lock.is_symlink()), ("", False))
+        # Ctrl-C in the pause of a list closes it too.
+        self.article("10.5555/one")
+        (self.home / "dois").write_text("10.5555/one\n10.5555/two\n")
+        words = ["papers", "fetch", "--doi-file", "dois", "--delay-secs", "60"]
+        with subprocess.Popen(
+            [BINARY, *words, *start, "--cdp-url", url, "--json"],
+            cwd=self.home,
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as process:
+            self.assertEqual(json.loads(process.stdout.readline())["status"], "ok")
+            self.assertTrue(lock.is_symlink())
+            process.send_signal(signal.SIGINT)
+            process.communicate(timeout=30)
+        self.assertEqual((process.returncode, lock.is_symlink()), (1, False))
+        # So does a reader that goes away.
+        with subprocess.Popen(
+            [BINARY, *words[:-1], "1", *start, "--cdp-url", url, "--json", "--force"],
+            cwd=self.home,
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as process:
+            process.stdout.readline()
+            process.stdout.close()
+            process.wait(60)
+        self.assertEqual((process.returncode, lock.is_symlink()), (1, False))
+        self.institution(resolver=False)
+        sign_in = "https://login.microsoftonline.com/x/authorize"
+        self.web.redirect(GATEWAY + "https://doi.org/" + DOI, sign_in)
+        self.web.html(sign_in, "Sign in")
+        args = (DOI, "--force", *start)
+        for _ in range(2):
+            self.command(*args, url=url, code=1)
+        rows, _ = self.command(*args, "--keep-browser", url=url, code=1)
+        self.assertIn("without --headless", rows[0]["next"])
+        self.assertTrue(lock.is_symlink())
+        with urllib.request.urlopen(url + "/json/list", timeout=10) as reply:
+            pages = [row["url"] for row in json.load(reply) if row["type"] == "page"]
+        self.assertNotIn(sign_in, pages, "sign-in pages must not pile up")
+        # It already runs now, so this fetch leaves it running.
+        self.command(*args, url=url, code=1)
+        self.assertTrue(lock.is_symlink())
+        subprocess.run(stop, env=self.env, check=True, capture_output=True, timeout=30)
+        self.assertFalse(lock.is_symlink())
 
 
 def main():

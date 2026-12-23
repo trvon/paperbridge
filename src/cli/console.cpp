@@ -29,7 +29,7 @@ std::vector<std::string> nextSteps(std::string_view code) {
     if (code == "browser_profile_in_use" || code == "browser_not_ours")
         return {"paperbridge browser status"};
     if (code == "browser_not_found")
-        return {"paperbridge browser start --chrome PROGRAM"};
+        return {"paperbridge browser start --help"};
     if (code == "key_refused")
         return {"paperbridge config init --key-file FILE"};
     if (code == "index_error")

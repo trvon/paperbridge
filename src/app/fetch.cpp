@@ -2,6 +2,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <deque>
+#include <fstream>
 #include <optional>
 #include <ranges>
 #include <set>
@@ -9,6 +10,7 @@
 #include "devtools.hpp"
 #include "pages.hpp"
 #include <paperbridge/app/access.hpp>
+#include <paperbridge/app/corpus.hpp>
 #include <paperbridge/app/fetch.hpp>
 #include <paperbridge/app/import.hpp>
 #include <paperbridge/app/records.hpp>
@@ -101,7 +103,7 @@ public:
     Tab(const Tab&) = delete;
     Tab& operator=(const Tab&) = delete;
     ~Tab() { finish(); }
-    void leaveOpen() { keep_ = true; }
+    void leaveOpen(bool open = true) { keep_ = open; }
 
     Loaded open(const std::string& url) {
         const auto limit = std::min(budget_.deadline, Clock::now() + pageLimit);
@@ -204,8 +206,14 @@ private:
                 (void)tools_.call("", "Target.activateTarget", {{"targetId", target_}}, {}, limit);
                 (void)tools_.call("", "Target.detachFromTarget", {{"sessionId", session_}}, {},
                                   limit);
-            } else if (!target_.empty())
+            } else if (!target_.empty()) {
                 (void)tools_.call("", "Target.closeTarget", {{"targetId", target_}}, {}, limit);
+                // Chrome replies before the tab is gone. If it ends first, it opens the page
+                // again at the next start.
+                while (Clock::now() < limit &&
+                       tools_.call("", "Target.getTargetInfo", {{"targetId", target_}}, {}, limit))
+                    std::this_thread::sleep_for(20ms);
+            }
         } catch (...) {
         }
     }
@@ -514,6 +522,43 @@ void save(const LocalPolicy& policy, const Json& work, std::string bytes, std::s
         result["replaced"] = saved->replaced;
 }
 
+// Never replaces a different file.
+Outcome<std::string> saveCopy(const std::filesystem::path& directory, const std::string& doi,
+                              const std::string& bytes) {
+    namespace fs = std::filesystem;
+    constexpr Failure unwritable{"output_unwritable",
+                                 "Could not save the PDF. Check the --out directory."};
+    std::string name;
+    for (const char c : doi.substr(0, 200))
+        name += (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                        std::string_view(".-_()").contains(c)
+                    ? c
+                    : '_';
+    std::error_code error;
+    fs::create_directories(directory, error);
+    if (!fs::is_directory(directory, error))
+        return std::unexpected(unwritable);
+    const auto file = fs::absolute(directory, error).lexically_normal() / (name + ".pdf");
+    if (fs::exists(fs::symlink_status(file, error))) {
+        const auto old = loadFile(file);
+        if (!old || *old != bytes)
+            return std::unexpected(Failure{"output_exists",
+                                           "The --out directory has another file with this paper's "
+                                           "name. Move it, then fetch again."});
+        return file.string();
+    }
+    std::ofstream stream(file, std::ios::binary | std::ios::noreplace);
+    if (!stream)
+        return std::unexpected(unwritable);
+    stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    stream.close();
+    if (!stream) {
+        fs::remove(file, error);
+        return std::unexpected(unwritable);
+    }
+    return file.string();
+}
+
 Json failed(Json result, const std::string& reason) {
     result["status"] = "failed";
     result["reason"] = reason;
@@ -521,7 +566,11 @@ Json failed(Json result, const std::string& reason) {
 }
 } // namespace
 
-Outcome<Json> fetchPaper(const LocalPolicy& policy, const Json& args, ProviderBudget budget) {
+Outcome<Json> fetchPaper(const LocalPolicy& policy, const Json& args, ProviderBudget budget,
+                         FetchRun* run) {
+    FetchRun plain;
+    if (!run)
+        run = &plain;
     auto text = [&](const char* key, const char* fallback) {
         return args.contains(key) && args.at(key).is_string() ? args.at(key).get<std::string>()
                                                               : std::string(fallback);
@@ -547,6 +596,17 @@ Outcome<Json> fetchPaper(const LocalPolicy& policy, const Json& args, ProviderBu
             return std::unexpected(papers.error());
         for (const auto& paper : *papers)
             if (paper.fullText && normalizedDoi(paper.doi) == doi) {
+                if (!run->directory.empty()) {
+                    const auto file =
+                        policy.corpus / "files" / paper.hash.substr(0, 2) / (paper.hash + ".pdf");
+                    const auto pdf = paper.pdf ? loadFile(file) : std::unexpected(kInvalidCorpus);
+                    if (!pdf)
+                        break; // Only its text is stored. Fetch the PDF.
+                    const auto copy = saveCopy(run->directory, doi, *pdf);
+                    if (!copy)
+                        return failed(std::move(result), copy.error().reason);
+                    result["saved_path"] = *copy;
+                }
                 result.update({{"status", "ok"}, {"cached", true}, {"paper_id", paper.id}});
                 put(result, "title", paper.title);
                 return result;
@@ -572,31 +632,72 @@ Outcome<Json> fetchPaper(const LocalPolicy& policy, const Json& args, ProviderBu
         const auto start = need(sourceAccess({{"doi", doi}})).at("selected_url").get<std::string>();
         result["route_url"] = start;
         auto publisher = work.value("resource_url", work.value("url", ""));
-        if (const auto host = pages::parse(publisher).host;
-            host.empty() || host == "doi.org" || host == "dx.doi.org")
+        const auto site = pages::parse(publisher).host;
+        if (site.empty() || site == "doi.org" || site == "dx.doi.org")
             publisher.clear();
+        // The DOI resolver leads to every publisher, so there the publisher's host counts.
+        auto host = pages::parse(start).host;
+        if (host == "doi.org")
+            host = publisher.empty() ? "" : site;
+        if (run->closedHosts.contains(host)) {
+            result["status"] = "auth_required";
+            result["reason"] = host + " already asked for a sign-in in this run";
+            result["next"] = "Sign in in the browser, then fetch this DOI again.";
+            return result;
+        }
         const Paper paper{doi, institution->resolver, pages::gatewayHosts(institution->gateway)};
         std::string bytes;
         {
-            DevTools tools;
-            if (auto connected = tools.connect(*address, budget.stop, budget.deadline);
-                !connected) {
-                if (std::string_view(connected.error().code) != "browser_unavailable")
+            std::optional<DevTools> tools(std::in_place);
+            auto connected = tools->connect(*address, budget.stop, budget.deadline);
+            auto absent = [&] {
+                return !connected &&
+                       std::string_view(connected.error().code) == "browser_unavailable";
+            };
+            if (absent() && run->launch) {
+                const auto browser = startBrowser(*run->launch);
+                if (!browser)
+                    return std::unexpected(browser.error());
+                run->launched = browser->at("status") == "started";
+                tools.emplace();
+                connected = tools->connect(*address, budget.stop, budget.deadline);
+            }
+            if (!connected) {
+                if (!absent())
                     return std::unexpected(connected.error());
+                run->unreachable = true;
                 result.erase("route_url");
                 return failed(std::move(result),
                               "No Chrome DevTools endpoint answered. Start one with paperbridge "
                               "browser start and sign in to your institution there.");
             }
-            Tab tab(tools, budget);
+            run->opened = true;
+            Tab tab(*tools, budget);
             auto routes = fallbacks(*institution, doi, publisher);
             routes.push_front({"direct", "direct route", start});
             bytes = follow(tab, paper, std::move(routes), result);
+            // Nobody sees this window, and Chrome would open the page again at each start.
+            if (run->launched && run->launch->headless)
+                tab.leaveOpen(false);
+        }
+        if (result.at("status") == "auth_required") {
+            run->signIn = true;
+            if (!host.empty())
+                run->closedHosts.insert(host);
+            if (run->launched && run->launch->headless)
+                result["next"] = "Run once without --headless to sign in, then fetch this DOI "
+                                 "again.";
         }
         if (bytes.empty())
             return result;
         result["bytes"] = bytes.size();
-        save(policy, work, std::move(bytes), budget.stop, result);
+        const auto copy =
+            run->directory.empty() ? Outcome<std::string>{} : saveCopy(run->directory, doi, bytes);
+        if (run->store)
+            save(policy, work, std::move(bytes), budget.stop, result);
+        if (!copy)
+            return failed(std::move(result), copy.error().reason);
+        put(result, "saved_path", *copy);
         return result;
     } catch (const Failure& failure) {
         const std::string_view code = failure.code;

@@ -18,4 +18,6 @@ struct BrowserRequest {
 [[nodiscard]] Outcome<nlohmann::json> stopBrowser(const BrowserRequest& request);
 // Counts the gateway's cookies. Their names and values are dropped unread.
 [[nodiscard]] Outcome<nlohmann::json> browserStatus(const BrowserRequest& request);
+// Opens a link in the user's own browser, or with a program that gets it as its only argument.
+[[nodiscard]] Outcome<void> openPage(const std::string& url, const std::string& program);
 } // namespace paperbridge

@@ -3,6 +3,7 @@
 #include "completions.hpp"
 #include "config.hpp"
 #include "console.hpp"
+#include "fetch.hpp"
 #include "mcp.hpp"
 #include "skill.hpp"
 #include <paperbridge/app/corpus.hpp>
@@ -496,13 +497,11 @@ int main(int argc, char** argv) {
     }
     auto* access = command(papers, "access", "Show the best route to a paper through your library");
     target(access, "DOI or URL");
-    auto* fetch =
-        command(papers, "fetch", "Fetch a PDF through your signed-in Chrome and store it");
-    target(fetch, "DOI");
-    std::string cdpUrl;
-    bool force = false;
-    fetch->add_option("--cdp-url", cdpUrl, "DevTools address (default http://127.0.0.1:9222)");
-    fetch->add_flag("--force", force, "Fetch again even if the text is already stored");
+    bool openLink = false;
+    std::string openWith;
+    access->add_flag("--open", openLink, "Open the link in your browser");
+    access->add_option("--browser", openWith, "Open the link with this program");
+    Fetch fetch(*papers);
     std::string bookId, output;
     std::size_t maxBytes = kDownloadLimit;
     auto* download = command(papers, "download",
@@ -557,11 +556,10 @@ int main(int argc, char** argv) {
          {open, quote, draft, check, links[0], links[1], links[2], items, collections, read})
         sub->add_option("--timeout-ms", limitMs, "Time limit per request (default 6000 to 8000)")
             ->check(CLI::Range(1, 60000));
-    fetch->add_option("--timeout-ms", limitMs, "Time limit (default 120000)")
-        ->check(CLI::Range(1, 300000));
     std::string root;
-    for (auto* sub : {serve, status, search, check, open, quote, draft, list, add, remove, exported,
-                      share, reindex, corpusStatus, links[0], links[1], links[2], fetch, read})
+    for (auto* sub :
+         {serve, status, search, check, open, quote, draft, list, add, remove, exported, share,
+          reindex, corpusStatus, links[0], links[1], links[2], fetch.app(), read})
         sub->add_option("--corpus", root, "Corpus directory (default: the configured one)");
 
     auto words = console::currentRoute({argv + 1, argv + argc});
@@ -677,6 +675,8 @@ int main(int argc, char** argv) {
                        : std::unexpected(row.error());
         };
         if (const auto done = changes.run(tools, json))
+            return *done;
+        if (const auto done = fetch.run(*policy, json))
             return *done;
         if (*add)
             return addPaper(*policy, addition, titleOption->count(), licenseOption->count(), json);
@@ -881,16 +881,17 @@ int main(int argc, char** argv) {
                 args["include"] = Json::array({include});
             return show(tools.run("get_citations", args));
         }
-        if (*access)
-            return show(tools.run("resolve_source_access",
-                                  {{normalizedDoi(id).empty() ? "url" : "doi", id}}));
-        if (*fetch) {
-            Json args = {{"doi", id}, {"force", force}};
-            if (!cdpUrl.empty())
-                args["cdp_url"] = cdpUrl;
-            auto result = tools.run("fetch_paper", args);
-            const bool saved = result && result->at("status") == "ok";
-            return show(result) || !saved;
+        if (*access) {
+            auto link = tools.run("resolve_source_access",
+                                  {{normalizedDoi(id).empty() ? "url" : "doi", id}});
+            if (link && link->value("browser_open_allowed", false) &&
+                (openLink || !openWith.empty())) {
+                const auto opened = openPage(link->at("selected_url"), openWith);
+                if (!opened)
+                    return report(opened.error(), json);
+                (*link)["opened"] = true;
+            }
+            return show(link);
         }
         filters["query"] = libraryQuery;
         for (const auto& [name, value] :

@@ -419,6 +419,21 @@ class Papers(unittest.TestCase):
                 else:
                     self.run_cli(*args, code=1)
 
+    def test_access_opens_the_link(self):
+        program = self.home / "browser"
+        program.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{self.home}/opened"\n')
+        program.chmod(0o755)
+        url = "https://example.org/a?b='c'&d=$(x)"
+        self.call("papers", "access", url)
+        self.assertFalse((self.home / "opened").exists())
+        result = self.call("papers", "access", url, "--browser", str(program))
+        self.assertTrue(result["opened"])
+        opened = (self.home / "opened").read_text()
+        self.assertEqual(opened, result["selected_url"] + "\n")
+        for bad in ("/nonexistent", "/usr/bin/false"):
+            self.call("papers", "access", url, "--browser", bad, code=1)
+        self.call("papers", "access", "file:///etc/hosts", "--open", code=1)
+
     def test_library(self):
         with library_fixture.library() as api:
             env = {

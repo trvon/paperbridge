@@ -12,8 +12,7 @@ commands are also missing:
 
 - `papers search`: `--log-yams`, `--audit-jsonl`
 - `papers refs`, `cited-by`, `related`: the stored citation graph, `--refresh`
-- `papers access`: opening the browser, holdings lookup
-- `papers fetch`: `--doi-file`, `--out`, `--no-ingest`, `--launch-browser`
+- `papers access`: holdings lookup
 - DOI lookup: `oa_pdf_url`
 - `item`, `collection`: hybrid mode
 - `status`: a live check that Zotero answers
@@ -89,6 +88,21 @@ commands are also missing:
 Tested with a stand-in and with Chrome on macOS on a temporary profile, headless and
 once in a window (`tests/cpp/browser.py`, `PAPERBRIDGE_TEST_WINDOW=1`). Not tested: a
 real sign-in, the real keychain, Linux.
+
+## Fetching and opening
+
+- `papers fetch --doi-file` prints one line per paper, as JSON with `--json`, and exits
+  1 unless all were fetched. It stops if no browser answers. Rust goes on.
+- After a sign-in page, later papers with the same route host are not opened. For a
+  route through `doi.org` the publisher's host from Crossref counts.
+- Ctrl-C closes the tab and a Chrome that the command started. A second one ends the
+  program at once.
+- `--out` never replaces a different file. A stored PDF is copied without a visit.
+- `--launch-browser` closes only a Chrome that it started. One with a window stays
+  open on a sign-in page.
+- `papers access` opens nothing unless `--open` or `--browser PROGRAM` is given. Rust
+  opens by default. The program gets the link as its only argument. `$BROWSER` and
+  `%s` are not used.
 
 ## Completions
 
