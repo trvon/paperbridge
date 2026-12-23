@@ -29,6 +29,33 @@ The variable (`1` or `0`) overrides the file. A value of the wrong type is off.
 Other audits show the variables. External reads and Zotero reads were off by
 default until 2026-12-23.
 
+## Hardened build
+
+The `hardened` Meson option is on by default. `conan/hardened` is a Conan profile
+with the same flags for blake3, pugixml, toml++ and utf8proc.
+
+| Protection | Flag |
+| --- | --- |
+| Stack overwrite | `-fstack-protector-strong` |
+| Buffer size checks in libc | `-D_FORTIFY_SOURCE=3`, `-fstrict-flex-arrays=3` |
+| Bounds and iterator checks in the C++ library | libc++ extensive mode, `_GLIBCXX_ASSERTIONS` |
+| Uninitialized variables | `-ftrivial-auto-var-init=zero` |
+| Signed overflow, bad shift, array bounds, division by zero | UBSan checks that stop the program |
+| Injected libraries, writable code (macOS) | hardened runtime signature |
+| Linux | read-only relocations, no executable stack, stack clash, CET or BTI |
+
+The Linux part and a GCC build are not tested. macOS supplies SQLite and libcurl.
+zpdf has Zig's own safety checks. Sanitizer builds leave out the checks that they
+do themselves.
+
+Zig's runtime has its own `__stack_chk_guard` with a fixed value, and the linker
+used it for the whole program. `subprojects/packagefiles/zpdf/build.sh` now
+exports only `zpdf_*`, and `tests/cpp/hardened.py` checks the result.
+
+CPU time against the same source without the option: local search 19.7 ms against
+17.9 ms, opening a text 13.2 against 12.9, a 6 MB PDF 452 against 459. The program
+is 3.2 MB against 3.1 MB.
+
 ## PDF text
 
 [zpdf](https://github.com/trvon/zpdf) reads PDF text, the fork that yams uses.

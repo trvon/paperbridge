@@ -170,7 +170,11 @@ class Scenarios:
         self.assertEqual({k: result.get(k) for k in fields}, fields, result)
 
     def closed(self):
-        self.assertEqual(self.chrome.open_pages(), [])
+        # Chrome answers closeTarget before the tab is gone.
+        deadline = time.monotonic() + 5
+        while (pages := self.chrome.open_pages()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(pages, [])
 
     def test_fetch_import_and_cache(self):
         self.web.works[DOI] = work()

@@ -93,15 +93,15 @@ int report(const Failure& failure, bool json) {
     return 1;
 }
 
-int usage(const std::string& reason, bool json, const std::string& help) {
+int usage(const std::string& reason, bool json, const std::string& command) {
     if (json)
         std::cerr << Json{{"error", "usage"},
                           {"reason", reason},
                           {"retryable", false},
-                          {"try", {help}}}
+                          {"try", {command}}}
                   << '\n';
     else
-        std::cerr << reason << "\nTry:\n  " << help << '\n';
+        std::cerr << reason << "\nTry:\n  " << command << '\n';
     return 2;
 }
 

@@ -2,6 +2,35 @@ project('paperbridge', 'cpp', version: '3.0.0-dev', meson_version: '>=1.1', defa
 
 add_project_arguments('-DPAPERBRIDGE_VERSION="' + meson.project_version() + '"', language: 'cpp')
 
+# conan/hardened has the same flags for the libraries.
+cpp = meson.get_compiler('cpp')
+if get_option('hardened')
+  add_project_arguments(cpp.get_supported_arguments(
+    '-fstack-protector-strong', '-ftrivial-auto-var-init=zero', '-fstrict-flex-arrays=3',
+    '-Wformat=2', '-Wimplicit-fallthrough', '-Wshadow'), language: 'cpp')
+  if host_machine.system() == 'linux'
+    # Unused or not supported on macOS.
+    add_project_arguments(cpp.get_supported_arguments(
+      '-fstack-clash-protection', '-fcf-protection=full', '-mbranch-protection=standard'), language: 'cpp')
+    add_project_link_arguments(cpp.get_supported_link_arguments(
+      '-Wl,-z,relro', '-Wl,-z,now', '-Wl,-z,noexecstack'), language: 'cpp')
+  endif
+  # The sanitizers do these checks themselves, and report more.
+  if get_option('b_sanitize') == 'none'
+    # Meson sets the fast mode of libc++ itself.
+    add_project_arguments('-U_LIBCPP_HARDENING_MODE', '-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE',
+      '-U_GLIBCXX_ASSERTIONS', '-D_GLIBCXX_ASSERTIONS=1', language: 'cpp')
+    if cpp.get_id() == 'clang'
+      # Undefined behavior stops the program. No runtime library is needed.
+      add_project_arguments('-fsanitize=bounds,integer-divide-by-zero,return,shift,signed-integer-overflow,unreachable',
+        '-fsanitize-trap=all', language: 'cpp')
+    endif
+    if get_option('optimization') not in ['0', 'plain']
+      add_project_arguments('-U_FORTIFY_SOURCE', '-D_FORTIFY_SOURCE=3', language: 'cpp')
+    endif
+  endif
+endif
+
 guide = import('fs').read('docs/skill-next.md')
 assert(not guide.contains(')pbGuide"'), 'Choose a different guide raw string delimiter')
 configure_file(input: 'src/cli/skill.hpp.in', output: 'skill.hpp', configuration: {'GUIDE': guide})
@@ -28,6 +57,9 @@ candidate = executable('paperbridge-cpp', contract, 'src/cli/main.cpp', 'src/cli
 open_tests = executable('open-tests', 'tests/cpp/open.cpp',
   dependencies: [core_dep, dependency('catch2-with-main', version: '>=3', include_type: 'system')])
 test('open contract', open_tests)
+if get_option('hardened')
+  test('hardened', python, args: ['-B', files('tests/cpp/hardened.py'), candidate])
+endif
 test('MCP contract', python, args: ['-B', files('scripts/dev/mcp_contract.py')])
 test('offline policy', python, args: [files('tests/cpp/policy.py'), candidate])
 test('offline discovery', python, args: [files('tests/cpp/discovery.py'), candidate])

@@ -1,2 +1,4 @@
+option('hardened', type: 'boolean', value: true,
+       description: 'Compile and link with exploit mitigations and runtime checks')
 option('simeon_title', type: 'boolean', value: false,
        description: 'Build the standalone title reranker against a local Simeon build')

@@ -711,9 +711,10 @@ int main(int argc, char** argv) {
         }
         if (*search) {
             const bool grimmory = std::ranges::contains(sources, "grimmory");
-            const bool stored = std::ranges::contains(sources, "paperseed");
-            const bool local = sources.size() < 2 && (cache == "only" ? sources.empty() || stored
-                                                                      : stored && cache != "off");
+            const bool fromStore = std::ranges::contains(sources, "paperseed");
+            const bool local =
+                sources.size() < 2 &&
+                (cache == "only" ? sources.empty() || fromStore : fromStore && cache != "off");
             if (cache == "only" && std::ranges::any_of(sources, [](const std::string& name) {
                     return name != "paperseed" && name != "research";
                 }))

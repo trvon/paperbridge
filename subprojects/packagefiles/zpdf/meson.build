@@ -13,5 +13,5 @@ endif
 library = custom_target('zpdf', output: 'libzpdf_capi.a',
   command: ['sh', files('build.sh'), meson.current_source_dir(), zig, '@PRIVATE_DIR@', '@OUTPUT@', target],
   # A new download is newer, so this rebuilds after the wrap changes.
-  depend_files: files('build.zig'))
+  depend_files: files('build.zig', 'build.sh'))
 zpdf_dep = declare_dependency(sources: library, link_with: library)

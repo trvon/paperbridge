@@ -1,0 +1,16 @@
+# Libraries that are linked into paperbridge, built with the flags of the
+# `hardened` Meson option. Use: conan install . -pr:a conan/hardened
+include(default)
+
+{% set flags = ["-fstack-protector-strong", "-ftrivial-auto-var-init=zero", "-fstrict-flex-arrays=3",
+                "-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=3"] %}
+{% set cxx = ["-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE", "-D_GLIBCXX_ASSERTIONS"] %}
+{% if platform.system() == "Linux" %}
+{% set flags = flags + ["-fstack-clash-protection"] %}
+{% endif %}
+
+[conf]
+tools.build:cflags={{ flags }}
+tools.build:cxxflags={{ flags + cxx }}
+# Without this Conan would reuse a library that was built without the flags.
+tools.info.package_id:confs=["tools.build:cflags", "tools.build:cxxflags"]
