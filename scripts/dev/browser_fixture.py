@@ -133,7 +133,9 @@ class FakeChrome:
         self.socket_url = None
         self.fragment = False
         self.scripts, self.lie = [], None
-        self.refuse = self.slow = None  # Fail this command, or answer it after a second.
+        self.refuse = self.slow = (
+            None  # Fail this command, or answer it after 3 s.
+        )
 
     def open_pages(self):
         return [tab["url"] for tab in self.tabs.values()]
@@ -141,7 +143,7 @@ class FakeChrome:
     def run(self, method, params, session):
         tab = self.tabs.get(session)
         if method == self.slow:
-            time.sleep(1)
+            time.sleep(3)
         if method == self.refuse:
             raise KeyError(method)
         if method == "Target.createTarget":
@@ -209,7 +211,9 @@ class FakeChrome:
         script = params["expression"]
         self.scripts.append(re.match(r"/\*paperbridge:(\w+)\*/", script)[1])
         if script.startswith("/*paperbridge:state*/"):
-            state = {k: tab[k] for k in ("url", "type", "title")} | {"ready": "complete"}
+            state = {k: tab[k] for k in ("url", "type", "title")} | {
+                "ready": "complete"
+            }
             state["url"] = self.lie or state["url"]
             return {"result": {"type": "string", "value": json.dumps(state)}}
         if script.startswith("/*paperbridge:html*/"):
@@ -219,7 +223,10 @@ class FakeChrome:
         link = json.loads(re.search(r'fetch\(("(?:[^"\\]|\\.)*")', script)[1])
         final, (status, _, body), _ = self.web.load(urljoin(tab["url"], link))
         if urlsplit(final)[:2] != urlsplit(tab["url"])[:2]:
-            return {"result": {"type": "object"}, "exceptionDetails": {"text": "failed"}}
+            return {
+                "result": {"type": "object"},
+                "exceptionDetails": {"text": "failed"},
+            }
         pdf = body.startswith(b"%PDF-")
         self.blob = body
         self.info = json.dumps(
@@ -234,7 +241,10 @@ class Socket(Handler):
     def do_GET(self):
         chrome = self.server.web
         if self.path == "/json/version":
-            url = chrome.socket_url or f"ws://127.0.0.1:{self.server.server_port}/devtools/x"
+            url = (
+                chrome.socket_url
+                or f"ws://127.0.0.1:{self.server.server_port}/devtools/x"
+            )
             body = json.dumps({"Browser": "Fake", "webSocketDebuggerUrl": url}).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
@@ -251,7 +261,9 @@ class Socket(Handler):
         self.send_response(101)
         self.send_header("Upgrade", "websocket")
         self.send_header("Connection", "Upgrade")
-        self.send_header("Sec-WebSocket-Accept", base64.b64encode(accept.digest()).decode())
+        self.send_header(
+            "Sec-WebSocket-Accept", base64.b64encode(accept.digest()).decode()
+        )
         self.end_headers()
         self.close_connection = True
         try:
@@ -300,7 +312,9 @@ class Socket(Handler):
         except KeyError:
             reply["error"] = {"code": -32000, "message": "synthetic"}
         # Events and pings arrive between replies.
-        self.frame(json.dumps({"method": "Target.targetInfoChanged", "params": {}}).encode())
+        self.frame(
+            json.dumps({"method": "Target.targetInfoChanged", "params": {}}).encode()
+        )
         self.frame(b"beat", opcode=9)
         text = json.dumps(reply).encode()
         if chrome.fragment and len(text) > 10:
@@ -340,10 +354,20 @@ def real_chrome(web, binary):
     # Chrome's helpers can still be writing the profile when it is removed.
     with TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         home = Path(tmp)
-        subject = ["-subj", "/CN=fixture", "-days", "2", "-nodes", "-newkey", "rsa:2048"]
+        subject = [
+            "-subj",
+            "/CN=fixture",
+            "-days",
+            "2",
+            "-nodes",
+            "-newkey",
+            "rsa:2048",
+        ]
         files = ["-keyout", str(home / "key"), "-out", str(home / "cert")]
         subprocess.run(
-            ["openssl", "req", "-x509", *subject, *files], check=True, capture_output=True
+            ["openssl", "req", "-x509", *subject, *files],
+            check=True,
+            capture_output=True,
         )
         both = home / "both.pem"
         both.write_bytes((home / "key").read_bytes() + (home / "cert").read_bytes())

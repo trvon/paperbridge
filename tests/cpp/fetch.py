@@ -660,7 +660,8 @@ class FakeBrowser(Scenarios, unittest.TestCase):
         for cancel in (False, True):
             with self.subTest(cancel=cancel), self.serve() as server:
                 self.chrome.commands.clear()
-                limit = 60000 if cancel else 600
+                # Enough to reach the browser on a busy machine, and less than its 3 s.
+                limit = 60000 if cancel else 2000
                 call = server.start(
                     "fetch_paper", doi=DOI, cdp_url=self.chrome.url, timeout_ms=limit
                 )
