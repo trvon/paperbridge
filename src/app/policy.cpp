@@ -180,6 +180,21 @@ std::expected<GrimmoryPolicy, const char*> resolveGrimmoryPolicy() {
     return GrimmoryPolicy{std::move(root), std::move(path)};
 }
 
+fs::path browserProfile() {
+    const auto base = baseDirectory("XDG_DATA_HOME", ".local/share");
+    auto profile = base.empty() ? fs::path{} : base / "paperbridge/chrome-profile";
+#ifdef __APPLE__
+    // Where earlier versions keep it on macOS.
+    std::error_code error;
+    if (environmentPath("XDG_DATA_HOME").empty() && !fs::exists(profile, error))
+        if (auto old =
+                environmentPath("HOME") / "Library/Application Support/paperbridge/chrome-profile";
+            fs::exists(old, error))
+            return old;
+#endif
+    return profile;
+}
+
 std::expected<LocalPolicy, const char*> resolveLocalPolicy(const fs::path& overrideRoot) {
     if (!overrideRoot.empty()) {
         return LocalPolicy{overrideRoot};

@@ -7,6 +7,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -258,29 +259,42 @@ class Settings(unittest.TestCase):
                 self.config("init", code=1)
         self.assertEqual(self.file.read_text(), saved)
 
+    def type_key(self, typed, end):
+        """Types at the prompt. Returns the exit status, the screen, and if echo is back on."""
+        parent, child = pty.openpty()
+        try:
+            with subprocess.Popen(
+                [BINARY, "config", "init"],
+                env=self.env,
+                stdin=child,
+                stdout=child,
+                stderr=child,
+            ) as process:
+                shown = b""
+                while b"API key: " not in shown:
+                    shown += os.read(parent, 1000)
+                os.write(parent, typed)
+                while end not in shown:
+                    shown += os.read(parent, 1000)
+                echo = termios.tcgetattr(child)[3] & termios.ECHO
+                return process.wait(10), shown, bool(echo)
+        finally:
+            os.close(child)
+            os.close(parent)
+
     def test_a_typed_key_is_not_shown(self):
         api = Zotero()
         self.addCleanup(api.server_close)
         self.addCleanup(api.shutdown)
         self.config("set", "cloud_api_base", api.base)
         self.env["PAPERBRIDGE_LOOPBACK_FIXTURE_KEY"] = SECRET
-        parent, child = pty.openpty()
-        self.addCleanup(os.close, parent)
-        with subprocess.Popen(
-            [BINARY, "config", "init"],
-            env=self.env,
-            stdin=child,
-            stdout=child,
-            stderr=child,
-        ) as process:
-            os.close(child)
-            shown = b""
-            while b"API key: " not in shown:
-                shown += os.read(parent, 1000)
-            os.write(parent, SECRET.encode() + b"\n")
-            while b"Saved." not in shown:
-                shown += os.read(parent, 1000)
-            self.assertEqual(process.wait(10), 0)
+        before = self.file.read_text()
+        status, _, echo = self.type_key(SECRET[:4].encode() + b"\x03", b"cancelled")
+        self.assertEqual((status, echo), (1, True))
+        self.assertEqual((api.calls, self.file.read_text()), ([], before))
+        typed = b"x\x7f" + SECRET.encode() + b"\n"
+        status, shown, echo = self.type_key(typed, b"Saved.")
+        self.assertEqual((status, echo), (0, True))
         self.assertNotIn(SECRET.encode(), shown)
         self.assertIn(SECRET, self.file.read_text())
 

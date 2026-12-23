@@ -39,6 +39,9 @@ struct GrimmoryPolicy {
 
 [[nodiscard]] std::expected<GrimmoryPolicy, const char*> resolveGrimmoryPolicy();
 
+// Where the Chrome for paper fetches keeps its sign-in. Empty without a home directory.
+[[nodiscard]] std::filesystem::path browserProfile();
+
 struct LocalPolicy {
     std::filesystem::path corpus;
     static constexpr Capability available[] = {{Source::Paperseed, View::Metadata},

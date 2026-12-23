@@ -23,15 +23,6 @@ using pages::Page;
 
 constexpr std::size_t maxPdf = 64 * 1024 * 1024;
 constexpr auto pageLimit = 30s;
-constexpr const char* launchLine =
-#ifdef __APPLE__
-    "open -na 'Google Chrome' --args "
-#else
-    "google-chrome-stable "
-#endif
-    "--remote-debugging-port=9222 --no-first-run "
-    "--no-default-browser-check "
-    "--user-data-dir=\"$HOME/.local/share/paperbridge/chrome-profile\"";
 
 // Page scripts read the page and fetch a link. They change nothing in it.
 constexpr const char* stateScript =
@@ -594,9 +585,8 @@ Outcome<Json> fetchPaper(const LocalPolicy& policy, const Json& args, ProviderBu
                     return std::unexpected(connected.error());
                 result.erase("route_url");
                 return failed(std::move(result),
-                              std::string("No Chrome DevTools endpoint answered. Start Chrome and "
-                                          "sign in to your institution there: ") +
-                                  launchLine);
+                              "No Chrome DevTools endpoint answered. Start one with paperbridge "
+                              "browser start and sign in to your institution there.");
             }
             Tab tab(tools, budget);
             auto routes = fallbacks(*institution, doi, publisher);

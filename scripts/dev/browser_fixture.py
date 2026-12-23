@@ -131,11 +131,11 @@ class FakeChrome:
         self.blob, self.at, self.origins, self.chunks = b"", 0, [], 0
         self.break_after = None  # Drop the connection at this command.
         self.socket_url = None
+        self.process = {"type": "browser", "id": os.getpid()}
+        self.cookies, self.closing = [], lambda: None
         self.fragment = False
         self.scripts, self.lie = [], None
-        self.refuse = self.slow = (
-            None  # Fail this command, or answer it after 3 s.
-        )
+        self.refuse = self.slow = None  # Fail this command, or answer it after 3 s.
 
     def open_pages(self):
         return [tab["url"] for tab in self.tabs.values()]
@@ -146,6 +146,13 @@ class FakeChrome:
             time.sleep(3)
         if method == self.refuse:
             raise KeyError(method)
+        if method == "SystemInfo.getProcessInfo":
+            return {"processInfo": [{"type": "GPU", "id": 1}, self.process]}
+        if method == "Storage.getCookies":
+            return {"cookies": self.cookies}
+        if method == "Browser.close":
+            self.closing()
+            return {}
         if method == "Target.createTarget":
             assert params["url"] == "about:blank"
             key = f"TAB{len(self.commands)}"

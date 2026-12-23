@@ -153,11 +153,16 @@ Each call asks OpenAlex again, with Semantic Scholar as fallback. Nothing is sto
 
 ```bash
 paperbridge papers access 10.1145/3460120.3484766
+paperbridge browser start       # opens Chrome on its own profile; the user signs in there
+paperbridge browser status      # is it running, is there a sign-in for the gateway
 paperbridge papers fetch 10.1145/3460120.3484766
+paperbridge browser stop        # closes it cleanly, so the sign-in is kept
 ```
 
-`access` prints the best link and does not open it. `fetch` uses a Chrome that the
-**user** started with remote debugging and signed in to. It stores the PDF.
+`access` prints the best link and does not open it. `fetch` stores the PDF. It uses the
+Chrome from `browser start`, where the **user** signed in. All but `access` need
+`allow_browser`. Always start this profile with `browser start`. Started any other way, Chrome
+forgets the sign-in.
 
 - Never enter, ask for or pass on credentials.
 - `auth_required`: ask the user to sign in in the tab that was left open, then run it once more.

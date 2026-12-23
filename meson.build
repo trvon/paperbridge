@@ -45,7 +45,7 @@ core = static_library('paperbridge-core', 'src/app/open.cpp', 'src/app/document.
   dependencies: dependency('libutf8proc'))
 core_dep = declare_dependency(link_with: core, include_directories: headers)
 
-candidate = executable('paperbridge-cpp', contract, 'src/cli/main.cpp', 'src/cli/console.cpp', 'src/cli/changes.cpp', 'src/cli/config.cpp', 'src/cli/completions.cpp', 'src/cli/mcp.cpp', 'src/cli/schemas.cpp', 'src/app/policy.cpp', 'src/app/settings.cpp', 'src/app/corpus.cpp', 'src/app/import.cpp', 'src/app/records.cpp', 'src/app/fetch.cpp', 'src/app/pages.cpp', 'src/app/devtools.cpp',
+candidate = executable('paperbridge-cpp', contract, 'src/cli/main.cpp', 'src/cli/console.cpp', 'src/cli/changes.cpp', 'src/cli/config.cpp', 'src/cli/browser.cpp', 'src/cli/completions.cpp', 'src/cli/mcp.cpp', 'src/cli/schemas.cpp', 'src/app/policy.cpp', 'src/app/settings.cpp', 'src/app/corpus.cpp', 'src/app/import.cpp', 'src/app/records.cpp', 'src/app/fetch.cpp', 'src/app/pages.cpp', 'src/app/devtools.cpp', 'src/app/browser.cpp',
   'src/app/transfer.cpp', 'src/app/grimmory.cpp', 'src/app/library.cpp', 'src/app/providers.cpp', 'src/app/doi.cpp', 'src/app/bibliographic.cpp', 'src/app/scholarly.cpp', 'src/app/catalogs.cpp', 'src/app/keyed.cpp', 'src/app/external.cpp', 'src/app/research.cpp', 'src/app/workspace.cpp', 'src/app/structure.cpp', 'src/app/scaffold.cpp', 'src/app/readaloud.cpp', 'src/app/access.cpp', 'src/app/citations.cpp', 'src/app/writes.cpp', 'src/app/identity.cpp', 'src/app/remote_document.cpp', 'src/app/pdf.cpp', 'src/app/pdftext.cpp',
   dependencies: [core_dep, dependency('zpdf'), dependency('libutf8proc'), dependency('threads'), dependency('sqlite3', version: '>=3.31'),
                  dependency('libcurl', version: '>=7.85'), dependency('libblake3'),
@@ -75,6 +75,7 @@ test('corpus replacement', python, args: ['-B', files('tests/cpp/replace.py'), c
 test('paper fetch', python, args: ['-B', files('tests/cpp/fetch.py'), candidate], timeout: 90)
 test('settings', python, args: ['-B', files('tests/cpp/settings.py'), candidate])
 test('completions', python, args: ['-B', files('tests/cpp/completions.py'), candidate])
+test('browser commands', python, args: ['-B', files('tests/cpp/browser.py'), candidate], timeout: 90)
 test('paper commands', python, args: ['-B', files('tests/cpp/papers.py'), candidate], timeout: 90)
 test('library changes', python, args: ['-B', files('tests/cpp/writes.py'), candidate])
 test('MCP stdio', python, args: ['-B', files('tests/cpp/mcp.py'), candidate])

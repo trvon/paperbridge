@@ -2,7 +2,8 @@
 
 `fetch_paper` opens a DOI in the Chrome that the user started and signed in to,
 fetches the PDF from the page and imports it. It is in the C++ `full` profile
-only. There is no C++ `papers fetch` or `browser` command.
+and as `papers fetch`. The [browser commands](cpp-cli.md#browser) start and stop
+that Chrome.
 
 ```sh
 export PAPERBRIDGE_ALLOW_BROWSER=1 PAPERBRIDGE_ALLOW_PROVIDERS=1
@@ -21,7 +22,7 @@ setup. They were implemented from that page, `tests/fetch_cdp.rs` and
 | Locks | `fetch_paper` has its own worker, so a slow page does not delay other calls. One worker also means one tab at a time per server. |
 | Accounting | 120 s per call by default, `timeout_ms` up to 300 s, 30 s per page. PDFs up to 64 MiB. Saving has its own 60 s. |
 
-It sends 14 DevTools commands and no others. It does not type, click, read
+A fetch sends 14 DevTools commands and no others. It does not type, click, read
 cookies or read page storage. On an identity provider's page it reads only the
 address and load state. The page address comes from the browser, not from page
 scripts, and the PDF is fetched in an isolated world so a page cannot replace
@@ -102,7 +103,7 @@ paper, and the result has no page text. Exceptions:
 
 - The embedded guide does not mention the two opt-in variables. The tool
   description and the errors do.
-- The Chrome command in the error is the Linux one, as in Rust.
+- The error for a missing browser names `paperbridge browser start`.
 - `failed` is a result, not an MCP error, as in Rust. A disabled opt-in is an
   error with a recovery action.
 

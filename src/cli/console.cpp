@@ -26,6 +26,10 @@ std::vector<std::string> nextSteps(std::string_view code) {
         return {"paperbridge config check", "paperbridge config path"};
     if (code == "library_disabled")
         return {"paperbridge config init", "paperbridge config check"};
+    if (code == "browser_profile_in_use" || code == "browser_not_ours")
+        return {"paperbridge browser status"};
+    if (code == "browser_not_found")
+        return {"paperbridge browser start --chrome PROGRAM"};
     if (code == "key_refused")
         return {"paperbridge config init --key-file FILE"};
     if (code == "index_error")

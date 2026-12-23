@@ -610,7 +610,7 @@ class FakeBrowser(Scenarios, unittest.TestCase):
             self.chrome.socket_url = url
             result = self.fetch()
             self.expect(result, status="failed")
-            self.assertIn("--user-data-dir=", result["reason"])
+            self.assertIn("paperbridge browser start", result["reason"])
         with socket.socket() as unused:
             unused.bind(("127.0.0.1", 0))
             url = f"http://127.0.0.1:{unused.getsockname()[1]}"

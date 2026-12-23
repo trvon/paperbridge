@@ -1,3 +1,4 @@
+#include "browser.hpp"
 #include "changes.hpp"
 #include "completions.hpp"
 #include "config.hpp"
@@ -545,6 +546,7 @@ int main(int argc, char** argv) {
 
     Changes changes(app);
     Config config(app);
+    const Browser browser(app);
     std::string shell;
     auto* completions = app.add_subcommand("completions", "Print a shell completion script");
     completions->add_option("SHELL", shell, "Shell to print it for")
@@ -604,6 +606,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (const auto done = config.run(json))
+        return *done;
+    if (const auto done = browser.run(json))
         return *done;
     if (*download) {
         auto policy = resolveGrimmoryPolicy();

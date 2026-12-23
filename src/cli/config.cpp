@@ -5,6 +5,7 @@
 #include <paperbridge/app/policy.hpp>
 #include <paperbridge/app/settings.hpp>
 
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
@@ -31,26 +32,35 @@ Outcome<std::string> readSecret(const std::string& name) {
     return text;
 }
 
-// Hides what is typed, and shows it again after any exit from the scope.
-class Hidden {
-public:
-    Hidden() : known_(tcgetattr(STDIN_FILENO, &before_) == 0) {
-        auto quiet = before_;
-        quiet.c_lflag &= ~static_cast<tcflag_t>(ECHO);
-        if (known_)
-            tcsetattr(STDIN_FILENO, TCSAFLUSH, &quiet);
+// Reads one line from the terminal without showing it. Nothing if it is cancelled. Ctrl-C arrives
+// as a character here, so the terminal always gets its settings back.
+std::optional<std::string> askHidden(std::string_view prompt) {
+    termios before{};
+    if (tcgetattr(STDIN_FILENO, &before) != 0)
+        return std::nullopt;
+    auto quiet = before;
+    quiet.c_lflag &= ~static_cast<tcflag_t>(ECHO | ICANON | ISIG);
+    // Before the prompt: a key pasted at once must be neither shown nor lost.
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &quiet);
+    std::cerr << prompt;
+    std::optional<std::string> line{""};
+    for (char c = 0; line;) {
+        const auto count = read(STDIN_FILENO, &c, 1);
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count <= 0 || c == 3 || c == 4)
+            line.reset();
+        else if (c == '\n' || c == '\r')
+            break;
+        else if (c != 8 && c != 127)
+            *line += c;
+        else if (!line->empty())
+            line->pop_back();
     }
-    Hidden(const Hidden&) = delete;
-    Hidden& operator=(const Hidden&) = delete;
-    ~Hidden() {
-        if (known_)
-            tcsetattr(STDIN_FILENO, TCSAFLUSH, &before_);
-    }
-
-private:
-    termios before_{};
-    bool known_;
-};
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &before);
+    std::cerr << '\n';
+    return line;
+}
 
 int save(const std::vector<SettingChange>& changes, bool json) {
     if (auto saved = saveSettings(changes); !saved)
@@ -145,10 +155,11 @@ int Config::init(bool json) {
     } else if (saved->value && !saved->value->empty())
         key = *saved->value;
     else if (isatty(STDIN_FILENO)) {
-        std::cerr << "Create a key at https://www.zotero.org/settings/keys/new\nAPI key: ";
-        const Hidden hidden;
-        std::getline(std::cin, key);
-        std::cerr << '\n';
+        auto line =
+            askHidden("Create a key at https://www.zotero.org/settings/keys/new\nAPI key: ");
+        if (!line)
+            return console::report(kCancelled, json);
+        key = std::move(*line);
         typed = true;
     } else
         return console::usage("Give the API key with --key-file.", json,

@@ -6,14 +6,14 @@ command in `cpp_path` and the differences in `cpp`.
 
 ## State
 
-45 of 49 Rust commands have a C++ path. Missing: `update` and three `browser`
-commands. These outcomes of present
+48 of 49 Rust commands have a C++ path. Missing: `update`, which belongs to the
+release work: run now, it would put the Rust version back. These outcomes of present
 commands are also missing:
 
 - `papers search`: `--log-yams`, `--audit-jsonl`
 - `papers refs`, `cited-by`, `related`: the stored citation graph, `--refresh`
 - `papers access`: opening the browser, holdings lookup
-- `papers fetch`: `--doi-file`, `--launch-browser`
+- `papers fetch`: `--doi-file`, `--out`, `--no-ingest`, `--launch-browser`
 - DOI lookup: `oa_pdf_url`
 - `item`, `collection`: hybrid mode
 - `status`: a live check that Zotero answers
@@ -23,6 +23,7 @@ commands are also missing:
 | Group | Commands |
 | --- | --- |
 | top level | `serve`, `status`, `skill`, `completions` |
+| `browser` | `start`, `status`, `stop` |
 | `config` | `init`, `get`, `set`, `unset`, `check`, `path`, `snippet` |
 | `papers` | `search`, `open`, `quote`, `check`, `skill`, `list`, `add`, `remove`, `export`, `share`, `reindex`, `status`, `refs`, `cited-by`, `related`, `access`, `fetch`, `download` |
 | `library` | `search`, `collections`, `read` |
@@ -66,6 +67,28 @@ commands are also missing:
 - A key is sent only to `api.zotero.org`. Rust's `--api-base` has no equivalent.
 - With a damaged `config.toml`, `path`, `check` (which names the line), `snippet` and
   `completions` work. `get`, `set`, `unset` and `init` refuse and change nothing.
+
+## Browser
+
+- `browser start` runs Chrome on its own profile, by default
+  `~/.local/share/paperbridge/chrome-profile`, or the older macOS location if that
+  exists. It finds Chrome in `/Applications`. Rust tried only Linux names.
+- It passes `--restore-last-session`. Rust writes `restore_on_startup` to the profile.
+  With Chrome on macOS that did not keep a session cookie over a restart, and the
+  flag did. No file of the profile is edited. One start without the flag loses the
+  cookie, so this profile must always be started with `browser start`.
+- `browser stop` closes a browser only if the process it reports holds the profile's
+  lock. Any other browser is left alone. If Chrome does not end in 15 s the status is
+  `not_stopped` and the command exits 1.
+- `browser status` counts the cookies for the gateway host. Names and values are
+  dropped unread. Without a gateway it does not ask for cookies.
+- All three need `allow_browser` and connect to this machine only. The user's own
+  Chrome profile is refused. Chrome does not get `PAPERBRIDGE_*` variables.
+- `--profile` is now `--profile-dir`. `browser_command` is not read: use `--chrome`.
+
+Tested with a stand-in and with Chrome on macOS on a temporary profile, headless and
+once in a window (`tests/cpp/browser.py`, `PAPERBRIDGE_TEST_WINDOW=1`). Not tested: a
+real sign-in, the real keychain, Linux.
 
 ## Completions
 
@@ -115,7 +138,7 @@ its options.
 | Built CLI checked | yes; `tests/cpp/papers.py`, `cli_audit.py` |
 | JSON has IDs and state | yes |
 | Aliases hidden, with notice | yes |
-| Top-level sprawl | 9 entries; Rust has 12, of which `update` and `browser` are still to come |
+| Top-level sprawl | 10 entries; Rust has 12, of which `update` is still to come |
 
 Counts for the core jobs come from `cli_journeys.py`, sections "Now".
 
