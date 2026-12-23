@@ -1,0 +1,3 @@
+[[rules]]
+patterns = ["**"]
+compile_commands = ["target/cpp-debug", "target/simeon-build"]

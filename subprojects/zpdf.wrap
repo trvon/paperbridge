@@ -1,0 +1,9 @@
+# Text of PDF files. CC0-1.0. The same fork that yams uses.
+[wrap-git]
+url = https://github.com/trvon/zpdf.git
+revision = 27a51f6e96afbd297299a878568539d4d70c026c
+depth = 1
+patch_directory = zpdf
+
+[provide]
+zpdf = zpdf_dep

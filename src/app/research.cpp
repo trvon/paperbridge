@@ -1,0 +1,840 @@
+#include <algorithm>
+#include <future>
+#include <map>
+#include <set>
+#include <tuple>
+#include <paperbridge/app/corpus.hpp>
+#include <paperbridge/app/document.hpp>
+#include <paperbridge/app/import.hpp>
+#include <paperbridge/app/pdf.hpp>
+#include <paperbridge/app/research.hpp>
+#include <paperbridge/app/vox.hpp>
+
+namespace paperbridge {
+using Json = nlohmann::json;
+namespace fs = std::filesystem;
+namespace {
+Failure explain(OpenError error) {
+    switch (error) {
+        case OpenError::InvalidId:
+            return {"invalid_input",
+                    "Supply one Paperseed ID or a supported hit_id. See papers open --help."};
+        case OpenError::InvalidBudget:
+            return {"invalid_input", "Use --max-chars between 1 and 32000."};
+        case OpenError::SourceUnavailable:
+            return {"source_unavailable", "This build opens local Paperseed hits only."};
+        case OpenError::ViewUnavailable:
+            return {"view_unavailable", "No cached text. Try --want metadata."};
+        case OpenError::InvalidOffset:
+            return {"invalid_input", "offset must be on a UTF-8 character boundary; use "
+                                     "next_offset from the previous page."};
+        case OpenError::Cancelled:
+            return kCancelled;
+        case OpenError::InvalidText:
+            return {"invalid_text", "Cached text is not valid UTF-8. Reimport the document."};
+    }
+    std::unreachable();
+}
+
+Outcome<void> addMetadata(Json& result, const Json& entry, const OpenPlan& plan, bool hasText,
+                          std::stop_token stop) {
+    const auto& paper = entry.at("paper");
+    const auto& source = paper.at("metadata");
+    Json metadata = {{"paper_id", plan.id},
+                     {"has_full_text", hasText},
+                     {"title", source.at("title")},
+                     {"authors", source.value("authors", Json::array())},
+                     {"yams_hash", entry.value("yams_hash", Json(nullptr))}};
+    for (auto field : {"abstract_note", "arxiv_id", "doi", "source_url", "venue", "year"})
+        metadata[field] = source.value(field, Json(nullptr));
+    const Json emptyFile = Json::object();
+    const auto& file = paper.contains("file") ? paper.at("file") : emptyFile;
+    metadata["mime"] = file.value("mime", Json(nullptr));
+    // A stored path is descriptive only. loadText derives its own path from the hash.
+    metadata["stored_path"] = file.value("path", Json(nullptr));
+    auto& year = metadata.at("year");
+    if (year.is_number_integer())
+        year = year.dump();
+    if (!metadata.at("authors").is_array() || !metadata.at("title").is_string())
+        return std::unexpected(kInvalidCorpus);
+
+    Json omitted = Json::array();
+    std::size_t total = 0, returned = 0;
+    auto clip = [&](Json& value, const std::string& path) -> Outcome<void> {
+        if (!value.is_string())
+            return std::unexpected(kInvalidCorpus);
+        auto budget = plan;
+        budget.offset = 0;
+        budget.maxChars = std::max<std::size_t>(1, plan.maxChars - returned);
+        auto part = readPage(value.get_ref<const std::string&>(), budget, stop);
+        if (!part)
+            return std::unexpected(explain(part.error()));
+        const auto used = std::min(plan.maxChars - returned, part->totalChars);
+        total += part->totalChars;
+        returned += used;
+        if (used < part->totalChars) {
+            omitted.push_back(path);
+            value = used ? std::move(part->content) : "";
+        }
+        return {};
+    };
+    // Metadata spends its own scalar budget in lexical field order, excluding IDs.
+    for (auto& [key, value] : metadata.items()) {
+        if (value.is_null() || key == "has_full_text")
+            continue;
+        if (key == "authors") {
+            std::size_t i = 0;
+            for (auto& author : value) {
+                if (auto ok = clip(author, "metadata.authors[" + std::to_string(i++) + "]"); !ok)
+                    return ok;
+            }
+        } else if (key == "paper_id" || key == "doi" || key == "arxiv_id" || key == "yams_hash") {
+            if (!value.is_string())
+                return std::unexpected(kInvalidCorpus);
+        } else if (auto ok = clip(value, "metadata." + key); !ok)
+            return ok;
+    }
+    result["metadata"] = std::move(metadata);
+    result["metadata_status"] = "retrieved";
+    result["metadata_page"] = {
+        {"total_chars", total},
+        {"returned_chars", returned},
+        {"truncated", returned < total},
+        {"omitted_fields", std::move(omitted)},
+        {"recovery", "Increase max_chars (up to 32000) or use resolved identifiers for a targeted "
+                     "metadata lookup. Identity fields are outside the content character budget."}};
+    return {};
+}
+
+Outcome<Json> openCached(const fs::path& root, OpenPlan plan, const OpenRequest& request,
+                         const Json& catalog) {
+    const auto& stop = request.stop;
+    const Json* match = nullptr;
+    for (const auto& entry : catalog) {
+        if (stop.stop_requested())
+            return std::unexpected(kCancelled);
+        if (entry.at("paper").at("metadata").at("id") == plan.id) {
+            if (match) {
+                return std::unexpected(kInvalidCorpus);
+            }
+            match = &entry;
+        }
+    }
+    if (!match) {
+        return std::unexpected(
+            Failure{"not_found", "No matching paper. Check the ID and --corpus."});
+    }
+    Json result = {{"resolved", {{"paper_id", plan.id}}}};
+    if (!request.hitId.empty()) {
+        result["resolved"]["hit_id"] = "paperseed:" + plan.id;
+    }
+    const auto& paper = match->at("paper");
+    const bool hasText =
+        match->contains("full_text_path") && match->at("full_text_path").is_string();
+    if (plan.view == View::Metadata || request.includeMetadata) {
+        if (auto ok = addMetadata(result, *match, plan, hasText, stop); !ok)
+            return std::unexpected(ok.error());
+        if (plan.view == View::Metadata)
+            return result;
+    }
+    const bool pdf =
+        paper.contains("file") && paper.at("file").value("mime", "") == "application/pdf";
+    if (!hasText && !pdf) {
+        if (!request.completeStructure)
+            return std::unexpected(explain(OpenError::ViewUnavailable));
+        const auto& data = paper.at("metadata");
+        result["content_provenance"] = {{"origin", "paperseed_metadata"},
+                                        {"retrieval", "paperseed_cache"}};
+        auto doi = data.find("doi");
+        return withTextPage(
+            std::move(result), {}, plan, request, data.at("title").get_ref<const std::string&>(),
+            doi != data.end() && doi->is_string() ? doi->get_ref<const std::string&>() : "", &data);
+    }
+    const auto& hash = paper.at("file").at("hash").get_ref<const std::string&>();
+    Outcome<std::string> text = std::unexpected(explain(OpenError::ViewUnavailable));
+    if (hasText)
+        text = loadText(root, plan.id, hash);
+    bool extracted = false;
+    if (pdf && (!hasText || (text && text->empty()) ||
+                (!text && std::string_view(text.error().code) == "not_found"))) {
+        if (stop.stop_requested())
+            return std::unexpected(kCancelled);
+        if (std::chrono::steady_clock::now() >= request.deadline)
+            return std::unexpected(kTimeout);
+        auto bytes = loadPdf(root, plan.id, hash);
+        if (!bytes)
+            return std::unexpected(bytes.error());
+        text = extractPdf(*bytes, stop, request.deadline);
+        extracted = true;
+    }
+    if (!text)
+        return std::unexpected(text.error());
+    result["content_provenance"] = {
+        {"origin", extracted ? "direct_pdf_text" : "paperseed_fulltext"},
+        {"retrieval", "paperseed_cache"}};
+    const auto& metadata = paper.at("metadata");
+    const auto doi = metadata.find("doi");
+    return withTextPage(std::move(result), *text, plan, request,
+                        metadata.at("title").get_ref<const std::string&>(),
+                        doi != metadata.end() && doi->is_string()
+                            ? std::string_view(doi->get_ref<const std::string&>())
+                            : std::string_view{},
+                        &metadata);
+}
+
+} // namespace
+
+Outcome<Json> withTextPage(Json result, std::string_view text, OpenPlan plan,
+                           const OpenRequest& request, std::string_view title, std::string_view doi,
+                           const Json* fields) {
+    auto stop = request.stop;
+    if (request.toc || request.chapter) {
+        auto index = chapters(text, stop);
+        if (!index)
+            return std::unexpected(index.error());
+        if (request.toc) {
+            if (index->empty()) {
+                result["toc_status"] = "failed";
+                result["toc_error"] = {
+                    {"error", "invalid_input"},
+                    {"reason", "No numbered chapters detected. Read fulltext instead."},
+                    {"retryable", false},
+                    {"try", Json::array({"open_paper with want: [\"fulltext\"]"})},
+                    {"recovery", Json::array()}};
+            } else {
+                Json rows = Json::array();
+                for (const auto& chapter : *index)
+                    rows.push_back({{"id", "ch-" + std::to_string(chapter.number)},
+                                    {"number", chapter.number},
+                                    {"title", chapter.title}});
+                result["toc_status"] = "retrieved";
+                result["toc"] = {{"title", title},
+                                 {"total_chapters", rows.size()},
+                                 {"chapters", std::move(rows)}};
+            }
+        }
+        if (request.chapter) {
+            auto item = std::ranges::find(*index, *request.chapter, &Chapter::number);
+            if (item == index->end())
+                return std::unexpected(
+                    Failure{"chapter_not_found",
+                            "Chapter not found. Request toc to list available chapters."});
+            result["chapter"] = item->number;
+            result["resolved"]["chapter"] = item->number;
+            result["chapter_title"] = item->title;
+            text = text.substr(item->start, item->end - item->start);
+        }
+    }
+    if (request.structure) {
+        const auto& origin =
+            result.at("content_provenance").at("origin").get_ref<const std::string&>();
+        if (auto added = addStructure(result,
+                                      {result.at("resolved").value("item_key", plan.id), plan.id,
+                                       title, doi, origin, fields},
+                                      text, request);
+            !added)
+            return std::unexpected(added.error());
+    }
+    if (!request.retainText && !request.chunks) {
+        if (!request.structure)
+            result.erase("content_provenance");
+        return result;
+    }
+    if (request.clampPastEnd)
+        plan.offset = std::min(plan.offset, text.size());
+    auto page = readPage(text, plan, stop);
+    if (!page) {
+        return std::unexpected(explain(page.error()));
+    }
+    if (request.chunks) {
+        auto chunks =
+            voxChunks(request.wholeChunks ? text : page->content, request.chunkChars, stop);
+        if (!chunks)
+            return std::unexpected(chunks.error());
+        result["chunks"] = {{"chunk_count", chunks->size()},
+                            {"chunks", std::move(*chunks)},
+                            {"source", "open:" + plan.id}};
+        result["chunks_page"] = {
+            {"offset", plan.offset},
+            {"next_offset", page->nextOffset ? Json(*page->nextOffset) : Json(nullptr)},
+            {"total_chars", page->totalChars},
+            {"returned_chars", page->returnedChars},
+            {"truncated", plan.offset != 0 || page->nextOffset.has_value()}};
+        if (!request.retainText)
+            return result;
+    }
+    auto& body = result["fulltext"];
+    body = {{"content", page->content},
+            {"indexed_chars", page->returnedChars},
+            {"item_key", plan.id},
+            {"total_chars", page->totalChars}};
+    if (plan.offset != 0) {
+        body["offset"] = plan.offset;
+    }
+    if (page->nextOffset) {
+        body["next_offset"] = *page->nextOffset;
+    }
+    return result;
+}
+
+Outcome<Json> openCatalog(const LocalPolicy& policy, const Json& catalog,
+                          const OpenRequest& request) {
+    auto plan = planOpen(request, LocalPolicy::available);
+    if (!plan)
+        return std::unexpected(kInvalidCorpus);
+    return openCached(policy.corpus, std::move(*plan), request, catalog);
+}
+
+Outcome<Json> openLocal(const LocalPolicy& policy, const OpenRequest& request) try {
+    auto plan = planOpen(request, LocalPolicy::available);
+    if (!plan)
+        return std::unexpected(explain(plan.error()));
+    auto catalog = loadCatalog(policy.corpus);
+    if (!catalog)
+        return std::unexpected(catalog.error());
+    return openCached(policy.corpus, std::move(*plan), request, *catalog);
+} catch (const Json::exception&) {
+    return std::unexpected(kInvalidCorpus);
+} catch (const fs::filesystem_error&) {
+    return std::unexpected(kInvalidCorpus);
+}
+
+Outcome<Json> openSnapshot(const OpenRequest& request) {
+    if (request.view != View::Metadata || request.offset || !request.paperId.empty())
+        return std::unexpected(
+            Failure{"view_unavailable", "Grimmory snapshots support metadata only."});
+    auto policy = resolveGrimmoryPolicy();
+    if (!policy)
+        return std::unexpected(Failure{"invalid_config", policy.error()});
+    auto book = openGrimmory(*policy, std::string(request.hitId));
+    if (!book)
+        return std::unexpected(book.error());
+    return Json{{"resolved", {{"hit_id", book->hitId}}},
+                {"metadata", {{"title", book->title}, {"authors", book->authors}}},
+                {"metadata_status", "retrieved"},
+                {"content_provenance", {{"origin", "grimmory_snapshot"}}}};
+}
+
+Outcome<Json> loadCatalog(const fs::path& root, std::size_t* damaged) {
+    auto manifest = loadFile(root / "corpus.json");
+    if (!manifest) {
+        return std::unexpected(manifest.error());
+    }
+    auto catalog = Json::parse(*manifest, nullptr, false);
+    if (!catalog.contains("papers") || !catalog.at("papers").is_array()) {
+        return std::unexpected(kInvalidCorpus);
+    }
+    auto& rows = catalog.at("papers").get_ref<Json::array_t&>();
+    const auto left = std::erase_if(rows, [](const Json& row) { return !usableRecord(row); });
+    if (damaged)
+        *damaged = left;
+    return std::move(catalog.at("papers"));
+}
+
+Outcome<std::vector<CachedPaper>> cachedPapers(const fs::path& root, std::stop_token stop) {
+    std::vector<CachedPaper> papers;
+    if (!fs::exists(root / "corpus.json")) {
+        return papers;
+    }
+    auto catalog = loadCatalog(root);
+    if (!catalog) {
+        return std::unexpected(catalog.error());
+    }
+    papers.reserve(catalog->size());
+    for (const auto& entry : *catalog) {
+        if (stop.stop_requested())
+            return std::unexpected(kCancelled);
+        const auto& paper = entry.at("paper");
+        const auto& metadata = paper.at("metadata");
+        const auto doi = metadata.find("doi");
+        papers.push_back(
+            {metadata.at("id").get<std::string>(), metadata.at("title").get<std::string>(),
+             doi != metadata.end() && !doi->is_null() ? doi->get<std::string>() : "",
+             entry.contains("full_text_path") && entry.at("full_text_path").is_string(),
+             paper.contains("file") && paper.at("file").value("mime", "") == "application/pdf",
+             paper.contains("file") ? paper.at("file").value("hash", "") : ""});
+        // Optional fields come from an external writer. Ignore unexpected shapes.
+        auto& row = papers.back();
+        if (const auto names = metadata.find("authors");
+            names != metadata.end() && names->is_array())
+            for (const auto& author : *names)
+                if (author.is_string() && !author.get_ref<const std::string&>().empty())
+                    row.authors.push_back(author.get<std::string>());
+        for (auto [field, target] :
+             {std::pair{"year", &row.year}, {"venue", &row.venue}, {"source_url", &row.url}}) {
+            const auto value = metadata.find(field);
+            if (value == metadata.end())
+                continue;
+            if (value->is_string())
+                *target = value->get<std::string>();
+            else if (value->is_number_integer())
+                *target = value->dump();
+        }
+    }
+    return papers;
+}
+
+Json cacheSummary(const CachedPaper& paper) {
+    return {{"paper_id", paper.id},
+            {"cached", true},
+            {"has_full_text", paper.fullText},
+            {"yams_indexed", false}};
+}
+
+bool web(std::string_view url) {
+    return url.starts_with("https://") || url.starts_with("http://");
+}
+
+Json searchResponse(const SearchRequest& request, const SearchPage& page, SearchDetail detail) {
+    Json hits = Json::array();
+    for (const auto& hit : page.hits) {
+        const auto& paper = hit.paper;
+        Json ids = {{"paper_id", paper.id}};
+        if (!paper.doi.empty()) {
+            ids["doi"] = paper.doi;
+        }
+        // Public match confidence is distinct from the local ordering score.
+        double confidence = hit.score;
+        if (hit.kind == "tokens")
+            confidence = 0.5;
+        else if (hit.kind == "phrase")
+            confidence = 0.8F;
+        else if (hit.kind == "exact_title")
+            confidence = 0.95F;
+        Json row = {
+            {"hit_id", "paperseed:" + paper.id},
+            {"source", "paperseed"},
+            {"title", paper.title},
+            {"ids", std::move(ids)},
+            {"match", matchInfo(hit.kind, confidence)},
+            {"access", {{"cached", true}, {"full_text", paper.fullText}, {"pdf", paper.pdf}}},
+            {"next", {"open_paper"}}};
+        if (!paper.authors.empty())
+            row["authors"] = paper.authors;
+        if (!paper.year.empty())
+            row["year"] = paper.year;
+        if (detail.full) {
+            row["cache"] = cacheSummary(paper);
+            if (!paper.doi.empty())
+                row["doi"] = paper.doi;
+            if (!paper.venue.empty())
+                row["venue"] = paper.venue;
+            if (web(paper.url))
+                row["url"] = paper.url;
+        }
+        hits.push_back(std::move(row));
+    }
+    const bool more = request.offset < page.total && hits.size() < page.total - request.offset;
+    Json response = {
+        {"query", request.query},           {"total_count", page.total},
+        {"count_kind", "candidate_window"}, {"offset", request.offset},
+        {"limit", request.limit},           {"has_more", more},
+        {"hits", std::move(hits)},          {"diagnostics", {{"sources_ok", {"paperseed"}}}}};
+    if (more) {
+        response["next_offset"] = request.offset + page.hits.size();
+    }
+    return response;
+}
+
+Json matchInfo(std::string_view kind, double score) {
+    if (kind == "fulltext")
+        return {{"kind", "weak"}, {"score", 0.2F}};
+    if (kind.starts_with("exact_") && kind != "exact_title")
+        kind = "exact_id";
+    return {{"kind", kind}, {"score", score}};
+}
+
+void noteSource(Json& page, const char* list, std::string_view source, std::string_view reason) {
+    page["diagnostics"][list].push_back({{"source", source}, {"reason", reason}});
+}
+
+Outcome<void> annotateCached(const LocalPolicy& policy, Json& page, const SearchRequest& request,
+                             SearchDetail detail) try {
+    auto papers = cachedPapers(policy.corpus, request.stop);
+    if (!papers) {
+        if (request.stop.stop_requested())
+            return std::unexpected(kCancelled);
+        noteSource(page, "sources_failed", "paperseed", papers.error().code);
+        return {};
+    }
+    std::map<std::string, const CachedPaper*> held;
+    for (const auto& paper : *papers)
+        if (auto doi = normalizedDoi(paper.doi); !doi.empty())
+            held.try_emplace(std::move(doi), &paper);
+    for (auto& hit : page.at("hits")) {
+        const auto found = held.find(hit.at("ids").value("doi", ""));
+        if (found == held.end())
+            continue;
+        const auto& paper = *found->second;
+        hit["ids"]["paper_id"] = paper.id;
+        hit["access"]["cached"] = true;
+        hit["access"]["full_text"] = paper.fullText;
+        if (std::ranges::find(hit["next"], "open_paper") == hit["next"].end())
+            hit["next"].insert(hit["next"].begin(), "open_paper");
+        if (detail.full)
+            hit["cache"] = cacheSummary(paper);
+    }
+    return {};
+} catch (const Json::exception&) {
+    return std::unexpected(kInvalidCorpus);
+} catch (const fs::filesystem_error&) {
+    return std::unexpected(kInvalidCorpus);
+}
+
+void finishPage(Json& page, SearchDetail detail) {
+    if (detail.full) {
+        page["detail"] = "full";
+        return;
+    }
+    // Lengths count Unicode scalars and include the ellipsis.
+    auto shorten = [](Json& value, std::size_t limit) {
+        auto& text = value.get_ref<std::string&>();
+        std::size_t count = 0, cut = 0;
+        for (std::size_t i = 0; i < text.size(); ++i) {
+            if ((static_cast<unsigned char>(text[i]) & 0xc0) == 0x80)
+                continue;
+            if (++count == limit)
+                cut = i;
+        }
+        if (count <= limit)
+            return false;
+        text.resize(cut);
+        text += "\u2026";
+        return true;
+    };
+    for (auto& hit : page.at("hits")) {
+        const bool title = shorten(hit.at("title"), 240);
+        bool authors = false;
+        if (hit.contains("authors")) {
+            auto& names = hit.at("authors").get_ref<Json::array_t&>();
+            if (names.size() > 3) {
+                names.resize(3);
+                authors = true;
+            }
+            for (auto& name : names)
+                authors |= shorten(name, 80);
+        }
+        if (title || authors)
+            hit["truncation"] = {{"title", title}, {"authors", authors}};
+    }
+}
+
+Outcome<Json> localSearch(const LocalPolicy& policy, const SearchRequest& request,
+                          SearchDetail detail) try {
+    if (request.expired())
+        return std::unexpected(kTimeout);
+    auto papers = cachedPapers(policy.corpus, request.stop);
+    if (request.expired())
+        return std::unexpected(kTimeout);
+    if (!papers)
+        return std::unexpected(papers.error());
+    if (auto matched = matchBodies(policy.corpus, request, *papers); !matched)
+        return std::unexpected(matched.error());
+    auto page = searchCache(request, std::move(*papers));
+    if (!page) {
+        if (page.error() == SearchError::Cancelled)
+            return std::unexpected(kCancelled);
+        if (page.error() == SearchError::Timeout)
+            return std::unexpected(kTimeout);
+        if (page.error() == SearchError::InvalidCatalog)
+            return std::unexpected(kInvalidCorpus);
+        return std::unexpected(
+            Failure{"invalid_input", "Check the query and page limits. See papers search --help."});
+    }
+    return searchResponse(request, *page, detail);
+} catch (const Json::exception&) {
+    return std::unexpected(kInvalidCorpus);
+} catch (const fs::filesystem_error&) {
+    return std::unexpected(kInvalidCorpus);
+}
+
+Json catalogHit(const CatalogBook& book, bool saved) {
+    Json hit = {{"hit_id", book.hitId},
+                {"title", book.title},
+                {"authors", book.authors},
+                {"source", "grimmory"},
+                {"access", {{"full_text", false}, {"cached", saved}}},
+                {"next", saved ? Json::array({"open_paper"}) : Json::array()}};
+    if (!book.providerId.empty())
+        hit["grimmory_book_id"] = book.providerId;
+    if (!book.doi.empty())
+        hit["ids"]["doi"] = book.doi;
+    return hit;
+}
+
+namespace {
+struct Work {
+    Json hit;
+    double score = 0;
+    bool local = false;
+};
+
+using Pool = std::map<std::string, Work>;
+
+// Reconcile identifiers before ranking: a later mirror may link two earlier rows.
+class Identities {
+    std::map<std::string, std::string> parents;
+
+public:
+    std::string root(std::string key) {
+        while (parents.contains(key))
+            key = parents.at(key);
+        return key;
+    }
+    void observe(const Json& hit) {
+        if (!hit.contains("ids"))
+            return;
+        auto key = root(hit.at("hit_id").get<std::string>());
+        for (auto name : {"doi", "arxiv", "pmid", "isbn"}) {
+            const auto& ids = hit.at("ids");
+            if (!ids.contains(name))
+                continue;
+            auto other = root(std::string(name) + ":" + ids.at(name).get<std::string>());
+            if (key == other)
+                continue;
+            if (other < key)
+                std::swap(key, other);
+            parents[other] = key;
+        }
+    }
+};
+
+void contribute(Pool& pool, Json hits, bool local, Identities& aliases) {
+    std::set<std::string> ids, keys;
+    std::size_t rank = 0;
+    for (auto& hit : hits) {
+        ++rank;
+        const auto id = hit.at("hit_id").get<std::string>();
+        const auto key = aliases.root(id);
+        if (!ids.insert(id).second || !keys.insert(key).second)
+            continue;
+        Json origin = {{"source", hit.at("source")},
+                       {"hit_id", id},
+                       {"rank", rank},
+                       {"access", hit.at("access")}};
+        if (hit.contains("grimmory_book_id"))
+            origin["grimmory_book_id"] = hit.at("grimmory_book_id");
+        auto& work = pool[key];
+        // Local candidates are visited first so the retained ID opens offline.
+        if (work.hit.is_null()) {
+            work.hit = std::move(hit);
+            work.local = local;
+        } else if (hit.at("source") != "grimmory") {
+            for (auto field : {"pdf_url", "oa_pdf_url", "url", "abstract", "venue",
+                               "citation_count", "authors", "year"})
+                if (hit.contains(field) && !work.hit.contains(field))
+                    work.hit[field] = hit.at(field);
+            for (auto& [field, value] : hit.at("ids").items())
+                if (!work.hit["ids"].contains(field))
+                    work.hit["ids"][field] = value;
+            if (hit.at("access").value("pdf", false))
+                work.hit["access"]["pdf"] = true;
+            if (hit.at("ids").contains("doi") &&
+                std::ranges::find(work.hit["next"], "resolve_doi") == work.hit["next"].end())
+                work.hit["next"].push_back("resolve_doi");
+        }
+        work.hit["provenance"].push_back(std::move(origin));
+        work.score += 1.0 / (60.0 + rank);
+    }
+}
+
+} // namespace
+
+Outcome<Json> catalogSearch(const SearchRequest& query, Snapshots snapshots) try {
+    auto policy = resolveGrimmoryPolicy();
+    if (!policy)
+        return std::unexpected(Failure{"invalid_config", policy.error()});
+    if (snapshots == Snapshots::Disabled)
+        policy->snapshots.clear();
+    if (query.expired())
+        return std::unexpected(kTimeout);
+    auto page = searchGrimmory(*policy, query);
+    if (!page)
+        return std::unexpected(page.error());
+    Json hits = Json::array();
+    for (auto& book : page->books)
+        hits.push_back(catalogHit(book, !policy->snapshots.empty()));
+    const auto next = query.offset + hits.size();
+    Json result = {{"query", query.query},      {"hits", std::move(hits)},
+                   {"offset", query.offset},    {"limit", query.limit},
+                   {"count_kind", "unknown"},   {"total_count", nullptr},
+                   {"has_more", page->hasMore}, {"diagnostics", {{"sources_ok", {"grimmory"}}}}};
+    if (page->hasMore) {
+        result["next_offset"] = next;
+    }
+    return result;
+} catch (const Json::exception&) {
+    return std::unexpected(Failure{"invalid_feed", "Invalid Grimmory metadata."});
+}
+
+Outcome<Json> federatedSearch(const LocalPolicy& policy, const SearchRequest& request,
+                              Snapshots snapshots, Federation selection) {
+    if (request.stop.stop_requested())
+        return std::unexpected(kCancelled);
+    if (request.expired())
+        return std::unexpected(kTimeout);
+    auto window = request;
+    window.limit = request.perSource;
+    window.offset = 0;
+    const auto validation = searchCache(window, {});
+    if (!validation && validation.error() == SearchError::Timeout)
+        return std::unexpected(kTimeout);
+    if (request.query.size() > 2048 || request.limit == 0 || request.limit > 50 || !validation) {
+        return std::unexpected(
+            Failure{"invalid_input",
+                    "Use a searchable query up to 2048 bytes and 1..200 results per source."});
+    }
+    if (!selection.external.empty()) {
+        if (auto allowed = checkProviderAccess(selection.external.front()); !allowed)
+            return std::unexpected(allowed.error());
+    }
+    std::ranges::sort(selection.external);
+    std::vector<std::future<Outcome<Json>>> pending;
+    for (auto source : selection.external)
+        pending.push_back(std::async(std::launch::async, [&, source] {
+            return externalSearch(window, {source}, selection.detail);
+        }));
+    Json ok = Json::array(), failed = Json::array(), skipped = Json::array();
+    std::vector<std::pair<Json, bool>> pages;
+    Identities aliases;
+    auto accept = [&](const char* source, Outcome<Json> page, bool local) {
+        if (!page) {
+            failed.push_back({{"source", source}, {"reason", page.error().code}});
+            return;
+        }
+        if (page->contains("error")) {
+            auto& diagnostics = page->at("diagnostics");
+            for (auto field : {"sources_failed", "sources_skipped"}) {
+                if (!diagnostics.contains(field))
+                    continue;
+                auto& dest = std::string_view(field) == "sources_failed" ? failed : skipped;
+                for (auto& entry : diagnostics.at(field))
+                    dest.push_back(std::move(entry));
+            }
+            return;
+        }
+        ok.push_back(source);
+        auto& hits = page->at("hits");
+        for (const auto& hit : hits)
+            aliases.observe(hit);
+        pages.emplace_back(std::move(hits), local);
+    };
+    if (selection.paperseed)
+        accept("paperseed", localSearch(policy, window, selection.detail), true);
+    if (selection.research)
+        accept("research", workspaceSearch(window), true);
+    if (request.stop.stop_requested())
+        return std::unexpected(kCancelled);
+    if (selection.grimmory) {
+        // Grimmory pages hold at most 50 books.
+        auto shelf = window;
+        shelf.limit = std::min(shelf.limit, 50uz);
+        accept("grimmory", catalogSearch(shelf, snapshots), false);
+    }
+    for (size_t i = 0; i < pending.size(); ++i)
+        accept(adapter(selection.external[i]).name, pending[i].get(), false);
+    if (request.stop.stop_requested())
+        return std::unexpected(kCancelled);
+    if (ok.empty() && request.expired())
+        return std::unexpected(kTimeout);
+    Pool pool;
+    for (auto& [hits, local] : pages) {
+        if (request.stop.stop_requested())
+            return std::unexpected(kCancelled);
+        contribute(pool, std::move(hits), local, aliases);
+    }
+
+    std::vector<Work> ranked;
+    for (auto& [key, work] : pool)
+        ranked.push_back(std::move(work));
+    std::ranges::sort(ranked, {}, [](const Work& work) {
+        const bool readyWorkspace =
+            work.hit.at("source") == "research" && work.hit.at("access").at("full_text") == true;
+        return std::tuple{-work.score, !work.local, !readyWorkspace,
+                          std::string_view(work.hit.at("hit_id").get_ref<const std::string&>())};
+    });
+    Json hits = Json::array();
+    auto index = request.offset;
+    while (index < ranked.size() && hits.size() < request.limit) {
+        auto& work = ranked[index++];
+        work.hit["fusion_score"] = work.score;
+        hits.push_back(std::move(work.hit));
+    }
+    Json result = {
+        {"query", request.query},
+        {"offset", request.offset},
+        {"limit", request.limit},
+        {"per_source", request.perSource},
+        {"ranking", "rrf_60"},
+        {"hits", std::move(hits)},
+        {"count_kind", "candidate_window"},
+        {"total_count", ranked.size()},
+        {"has_more", index < ranked.size()},
+        {"diagnostics", {{"sources_ok", std::move(ok)}, {"sources_failed", std::move(failed)}}}};
+    if (!skipped.empty())
+        result["diagnostics"]["sources_skipped"] = std::move(skipped);
+    if (result["diagnostics"]["sources_ok"].empty()) {
+        result["error"] = "sources_failed";
+        result["reason"] = "No selected source succeeded. Check diagnostics.";
+        result["retryable"] = false;
+        if (selection.paperseed && selection.grimmory && !selection.research &&
+            selection.external.empty())
+            return std::unexpected(Failure{
+                "sources_failed",
+                "Neither source succeeded. Check corpus and Grimmory settings separately."});
+    }
+    if (index < ranked.size())
+        result["next_offset"] = index;
+    return result;
+}
+Outcome<void> budgetMetadata(Json& result, Json item, const OpenRequest& request) try {
+    Json omitted = Json::array();
+    size_t total = 0, used = 0;
+    auto clip = [&](auto& self, Json& value, const std::string& path) -> void {
+        if (request.stop.stop_requested())
+            throw kCancelled;
+        if (std::chrono::steady_clock::now() >= request.deadline)
+            throw kTimeout;
+        if (value.is_string()) {
+            auto left = request.maxChars - used;
+            auto page =
+                readPage(value.get_ref<const std::string&>(), 0, std::max(left, 1uz), request.stop);
+            if (!page)
+                throw request.stop.stop_requested()
+                    ? kCancelled
+                    : Failure{"invalid_response", "Invalid metadata text."};
+            total += page->totalChars;
+            used += std::min(left, page->totalChars);
+            if (page->totalChars > left) {
+                if (omitted.size() < 16)
+                    omitted.push_back(path);
+                value = left ? std::move(page->content) : "";
+            }
+        } else if (value.is_array()) {
+            size_t index = 0;
+            for (auto& child : value)
+                self(self, child, path + "[" + std::to_string(index++) + "]");
+        } else if (value.is_object()) {
+            for (auto& [name, child] : value.items())
+                self(self, child, path + "." + name);
+        }
+    };
+    for (auto& [key, value] : item.items())
+        if (key != "key" && key != "doi" && key != "parent_item" && key != "isbn" &&
+            key != "arxiv_id" && key != "notices" && key != "notices_checked" &&
+            key != "notices_failed")
+            clip(clip, value, "metadata." + key);
+    result["metadata"] = std::move(item);
+    result["metadata_status"] = "retrieved";
+    result["metadata_page"] = {
+        {"total_chars", total},
+        {"returned_chars", used},
+        {"truncated", used < total},
+        {"omitted_fields", std::move(omitted)},
+        {"recovery", "Increase max_chars (up to 32000) or use resolved identifiers for a targeted "
+                     "metadata lookup. Identity fields are outside the content character budget."}};
+    return {};
+} catch (Failure error) {
+    return std::unexpected(error);
+}
+} // namespace paperbridge

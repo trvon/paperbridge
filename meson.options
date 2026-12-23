@@ -1,0 +1,2 @@
+option('simeon_title', type: 'boolean', value: false,
+       description: 'Build the standalone title reranker against a local Simeon build')

@@ -1,0 +1,35 @@
+#pragma once
+#include <nlohmann/json.hpp>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <paperbridge/app/outcome.hpp>
+
+namespace paperbridge {
+
+// Finds one stored paper by paperseed:ID, ID, unique hash prefix, DOI, arXiv ID or ISBN.
+// Returns its corpus.json row. Fails with not_found if the corpus has no such paper.
+[[nodiscard]] Outcome<nlohmann::json> findPaper(const std::filesystem::path& root,
+                                                std::string_view id);
+// Adds newly stored text to the search index. Returns false if that failed.
+bool indexStored(const std::filesystem::path& root);
+// The public summary of a corpus.json row.
+[[nodiscard]] nlohmann::json paperSummary(const std::filesystem::path& root,
+                                          const nlohmann::json& row);
+// One BibTeX entry from corpus metadata or resolveDoi output.
+[[nodiscard]] std::string bibtex(const nlohmann::json& metadata);
+// Import fields from Paperbridge or Zotero metadata.
+[[nodiscard]] Outcome<nlohmann::ordered_json> importFields(const nlohmann::json& metadata);
+
+struct QuoteRequest {
+    std::string text; // Empty returns the whole page.
+    std::optional<std::size_t> page;
+    std::size_t context = 160;
+    std::size_t limit = 10;
+    bool matchCase = false;
+};
+// Exact passages with their page. Pages are separated by form feeds.
+[[nodiscard]] Outcome<nlohmann::json> quotes(std::string_view text, const QuoteRequest& request);
+
+} // namespace paperbridge

@@ -1,0 +1,177 @@
+{
+  "cli": {
+    "continuation": {
+      "content": " ecology research. River ecology study.\n",
+      "indexed_chars": 40,
+      "item_key": "64cb51ec4e8d",
+      "offset": 5,
+      "total_chars": 44
+    },
+    "open": {
+      "content_provenance": {
+        "origin": "paperseed_fulltext",
+        "retrieval": "paperseed_cache"
+      },
+      "fulltext": {
+        "content": "Café",
+        "indexed_chars": 4,
+        "item_key": "64cb51ec4e8d",
+        "next_offset": 5,
+        "total_chars": 44
+      },
+      "resolved": {
+        "hit_id": "paperseed:64cb51ec4e8d",
+        "paper_id": "64cb51ec4e8d"
+      }
+    },
+    "search": {
+      "count_kind": "candidate_window",
+      "diagnostics": {
+        "sources_ok": [
+          "paperseed"
+        ],
+        "sources_skipped": [
+          {
+            "reason": "yams_not_ready",
+            "source": "research"
+          }
+        ]
+      },
+      "has_more": false,
+      "hits": [
+        {
+          "access": {
+            "cached": true,
+            "full_text": true,
+            "pdf": false
+          },
+          "hit_id": "paperseed:64cb51ec4e8d",
+          "ids": {
+            "paper_id": "64cb51ec4e8d"
+          },
+          "match": {
+            "kind": "tokens",
+            "score": 0.5
+          },
+          "next": [
+            "open_paper",
+            "get_paper_structure"
+          ],
+          "source": "paperseed",
+          "title": "River ecology"
+        }
+      ],
+      "limit": 1,
+      "offset": 0,
+      "query": "ecology",
+      "total_count": 1
+    }
+  },
+  "core": {
+    "invalid_view": -32602,
+    "open": {
+      "content_provenance": {
+        "origin": "paperseed_fulltext",
+        "retrieval": "paperseed_cache"
+      },
+      "fulltext": {
+        "content": "Café",
+        "indexed_chars": 4,
+        "item_key": "64cb51ec4e8d",
+        "next_offset": 5,
+        "total_chars": 44
+      },
+      "resolved": {
+        "hit_id": "paperseed:64cb51ec4e8d",
+        "paper_id": "64cb51ec4e8d"
+      }
+    },
+    "prompts": [
+      "paperbridge_skill"
+    ],
+    "protocol": "2025-06-18",
+    "search": {
+      "count_kind": "candidate_window",
+      "diagnostics": {
+        "sources_ok": [
+          "paperseed"
+        ],
+        "sources_skipped": [
+          {
+            "reason": "yams_not_ready",
+            "source": "research"
+          }
+        ]
+      },
+      "has_more": false,
+      "hits": [
+        {
+          "access": {
+            "cached": true,
+            "full_text": true,
+            "pdf": false
+          },
+          "hit_id": "paperseed:64cb51ec4e8d",
+          "ids": {
+            "paper_id": "64cb51ec4e8d"
+          },
+          "match": {
+            "kind": "tokens",
+            "score": 0.5
+          },
+          "next": [
+            "open_paper",
+            "get_paper_structure"
+          ],
+          "source": "paperseed",
+          "title": "River ecology"
+        }
+      ],
+      "limit": 1,
+      "offset": 0,
+      "query": "ecology",
+      "total_count": 1
+    },
+    "tools": {
+      "backend_info": "130d0dd0bdb7ff25fe9e8e9d7b8aaa1ef9be812c9f614c1334fd162895c31cbf",
+      "open_paper": "81307060dcd31af695b6668a84d15002a69c85ec7343f1da85ab7c4e1147d5c9",
+      "query_paper": "40a709bceee6babaededa1883c9aca6a41195977e970cdc18b6db0f1706f6bc1",
+      "resolve_doi": "772bca47a6b2a20f0ddc71695a7a8dc5086e57b8cd07dadf4837fa907697ec3b",
+      "search_items": "98107c24160465a81c6caaad0f06d5d65d0539f665092e851a9d2a524952d3df",
+      "search_papers": "da4ba655506597fd601ab326250d87ab3e995c57fd878f08f8af17d15efb0256"
+    }
+  },
+  "full": {
+    "prompts": [
+      "paperbridge_skill"
+    ],
+    "protocol": "2025-06-18",
+    "tools": {
+      "backend_info": "130d0dd0bdb7ff25fe9e8e9d7b8aaa1ef9be812c9f614c1334fd162895c31cbf",
+      "create_collection": "e2396efe8bd76170e8ff57b979ab4dbfabfe4a69b7c3c9692e46003cb01f109c",
+      "create_item": "f730f87e599d620473690c565bcecaf4ff59dc249f8d77a6161820c010703116",
+      "delete_collection": "c5b3fa4c472dd32f7873377d2125c200276413d0e896d6d7030ac11d631ad1fd",
+      "delete_item": "eaa884a6a997d843c0ab4085879b5f9eeb090e6b508e47b71639b823e30dc089",
+      "fetch_paper": "23cb317ee99a9a7484eed1402338da478c1754301a1b6c7e58ac2a481bc8d851",
+      "get_citations": "81bae2d8d7bd623277dd51c7a60f4727030b916ecbf84e006fe5f38e8afd0701",
+      "get_item": "6e7b23f2b61bee2621c10fd32c7866eaf2a89d19be79fcf07f0dcf17699f19b2",
+      "get_item_fulltext": "2143e758712949b9473430b5bf03cfba4cd6b5f1488c37ea01f13e6df07c8882",
+      "get_paper_structure": "80b4efe80c9c6ce266f812ed55702058625638c74b2368d8d551aa96aa747730",
+      "get_pdf_text": "2143e758712949b9473430b5bf03cfba4cd6b5f1488c37ea01f13e6df07c8882",
+      "list_collections": "781cd48a6343558829daec5134bd4de2e047e09ae482b23626c8c5f051e0b12a",
+      "open_paper": "81307060dcd31af695b6668a84d15002a69c85ec7343f1da85ab7c4e1147d5c9",
+      "prepare_item_for_vox": "ca7c3d6016780554120202b1b6f2c275c17e4e86398cbe8ae481383e63eb75bf",
+      "prepare_paper_for_skill": "245b59d2694aa277b711acb098c4a05b04d41e6d3d64b00d437c83835db96516",
+      "prepare_search_result_for_vox": "81781460b7483db736887a83bf235524f658a6ed6570d345356ee8aacdc74f7c",
+      "prepare_vox_text": "b9ff4234ef8f3c6abb95968a07dded898551bb10dc3d9e215fa1971916bc0453",
+      "query_paper": "40a709bceee6babaededa1883c9aca6a41195977e970cdc18b6db0f1706f6bc1",
+      "resolve_doi": "772bca47a6b2a20f0ddc71695a7a8dc5086e57b8cd07dadf4837fa907697ec3b",
+      "resolve_source_access": "30f509e7c146725beced2d07e57237acd8faf526f2aa0e116e1cc97533dc2d94",
+      "search_items": "98107c24160465a81c6caaad0f06d5d65d0539f665092e851a9d2a524952d3df",
+      "search_papers": "da4ba655506597fd601ab326250d87ab3e995c57fd878f08f8af17d15efb0256",
+      "update_collection": "ef6460e49de92b5443cfa638cc86d9b3d9f93ed48364b843a079fe33e9167dcc",
+      "update_item": "2b3a2e20124cc07acfd66dcd7e4fe480e2869990724bf9430c4cfd9e844ee40b",
+      "validate_item": "865e6c50e5bd3547d32b3ebad64fa0a2a6a1d8938149cac773a459001bc3caa5"
+    }
+  }
+}

@@ -1,0 +1,248 @@
+#include <algorithm>
+#include <charconv>
+#include <cstdlib>
+#include <stdexcept>
+#include "transfer.hpp"
+#include <paperbridge/app/policy.hpp>
+#include <paperbridge/app/providers.hpp>
+
+namespace paperbridge {
+namespace {
+using Clock = std::chrono::steady_clock;
+constexpr ProviderAdapter registry[] = {
+    {Provider::Crossref, "crossref", "https://api.crossref.org", bibliographicWindow},
+    {Provider::OpenAlex, "openalex", "https://api.openalex.org", bibliographicWindow},
+    {Provider::Arxiv, "arxiv", "https://export.arxiv.org", scholarlyWindow},
+    {Provider::Dblp, "dblp", "https://dblp.org", scholarlyWindow},
+    {Provider::OpenReview, "openreview", "https://api2.openreview.net", scholarlyWindow},
+    {Provider::HuggingFace, "hugging_face", "https://huggingface.co/api", scholarlyWindow},
+    {Provider::EuropePmc, "europe_pmc", "https://www.ebi.ac.uk/europepmc/webservices/rest",
+     catalogWindow},
+    {Provider::Pubmed, "pubmed", "https://eutils.ncbi.nlm.nih.gov/entrez/eutils", catalogWindow},
+    {Provider::OpenLibrary, "openlibrary", "https://openlibrary.org", catalogWindow},
+    {Provider::SemanticScholar, "semantic_scholar", "https://api.semanticscholar.org/graph/v1",
+     keyedWindow, ProviderAuth::ApiKey, "semantic_scholar_api_key"},
+    {Provider::Core, "core", "https://api.core.ac.uk/v3", keyedWindow, ProviderAuth::Bearer,
+     "core_api_key"},
+    {Provider::Ads, "ads", "https://api.adsabs.harvard.edu/v1", keyedWindow, ProviderAuth::Bearer,
+     "ads_api_token"},
+    {Provider::ScholarApi, "scholarapi", "https://scholarapi.net/api/v1", keyedWindow,
+     ProviderAuth::ApiKey, "scholarapi_key"}};
+constexpr Failure disabled{"provider_disabled",
+                           "Set allow_providers = true in config.toml to use external sources."};
+constexpr Failure unavailable{"provider_unavailable", "Provider request failed. Retry later."};
+constexpr Failure invalid{"invalid_response", "Expected bounded provider JSON."};
+
+Outcome<std::string> origin(Provider source) {
+    if (!permitted(Permission::Providers))
+        return std::unexpected(disabled);
+    if (const auto* fixture = std::getenv("PAPERBRIDGE_PROVIDER_FIXTURE_PORT")) {
+        std::string_view value = fixture;
+        unsigned port{};
+        auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), port);
+        if (ec != std::errc{} || end != value.data() + value.size() || !port || port > 65535)
+            return std::unexpected(
+                Failure{"invalid_configuration", "Expected a numeric provider fixture port."});
+        return "http://127.0.0.1:" + std::to_string(port) + "/" + adapter(source).name;
+    }
+    return adapter(source).origin;
+}
+
+struct Response {
+    std::string body;
+    size_t limit;
+    bool overflow = false;
+};
+size_t receive(char* bytes, size_t size, size_t count, void* context) noexcept {
+    auto& response = *static_cast<Response*>(context);
+    auto& body = response.body;
+    if (size != 1 || count > response.limit - body.size()) {
+        response.overflow = true;
+        return 0;
+    }
+    try {
+        body.append(bytes, count);
+        return count;
+    } catch (...) {
+        return 0;
+    }
+}
+} // namespace
+
+Outcome<void> checkProviderAccess(Provider source) {
+    if (auto base = origin(source); !base)
+        return std::unexpected(base.error());
+    return {};
+}
+std::span<const ProviderAdapter> providerAdapters() {
+    return registry;
+}
+const ProviderAdapter& adapter(Provider source) {
+    auto found = std::ranges::find(registry, source, &ProviderAdapter::source);
+    if (found == std::end(registry))
+        throw std::logic_error("Unregistered provider");
+    return *found;
+}
+std::optional<Provider> providerByName(std::string_view name) {
+    if (name == "oa" || name == "open_alex")
+        name = "openalex";
+    if (name == "or" || name == "open_review")
+        name = "openreview";
+    if (name == "hf" || name == "huggingface")
+        name = "hugging_face";
+    if (name == "ol" || name == "open_library")
+        name = "openlibrary";
+    if (name == "europepmc" || name == "epmc")
+        name = "europe_pmc";
+    if (name == "pub_med" || name == "pm")
+        name = "pubmed";
+    if (name == "scholar_api" || name == "scholar" || name == "scolarapi")
+        name = "scholarapi";
+    if (name == "semanticscholar" || name == "s2")
+        name = "semantic_scholar";
+    if (name == "nasa_ads" || name == "nasaads")
+        name = "ads";
+    for (const auto& entry : registry)
+        if (name == entry.name)
+            return entry.source;
+    return std::nullopt;
+}
+
+std::string encodeComponent(std::string_view value) {
+    constexpr char digits[] = "0123456789ABCDEF";
+    std::string result;
+    for (unsigned char c : value) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~')
+            result += c;
+        else {
+            result += '%';
+            result += digits[c >> 4];
+            result += digits[c & 15];
+        }
+    }
+    return result;
+}
+
+namespace {
+Outcome<std::string> fetch(Provider source, const std::string& path, ProviderBudget budget,
+                           const std::string& post, std::string& credential, bool pdf = false) {
+    auto base = origin(source);
+    if (!base)
+        return std::unexpected(base.error());
+    if (!path.starts_with('/') || path.contains('\0'))
+        return std::unexpected(invalid);
+    if (budget.stop.stop_requested())
+        return std::unexpected(kCancelled);
+    const auto& entry = adapter(source);
+    std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(nullptr,
+                                                                        curl_slist_free_all);
+    if (entry.auth != ProviderAuth::None) {
+        auto key = providerCredential(entry.credential, base->starts_with("http://127.0.0.1:"));
+        if (!key)
+            return std::unexpected(Failure{"invalid_configuration", key.error()});
+        if (key->empty())
+            return std::unexpected(
+                Failure{"missing_api_key", "Configure a key for this provider."});
+        if (key->size() > 512 ||
+            !std::ranges::all_of(*key, [](unsigned char c) { return c >= 33 && c <= 126; }))
+            return std::unexpected(
+                Failure{"invalid_api_key", "Check the selected provider credential."});
+        credential = std::move(*key);
+        auto prefix = entry.auth == ProviderAuth::Bearer ? "Authorization: Bearer " : "X-API-Key: ";
+        headers.reset(curl_slist_append(nullptr, (prefix + credential).c_str()));
+        if (!headers)
+            return std::unexpected(unavailable);
+    }
+    if (!post.empty() && (source != Provider::Core || path != "/search/works" || !headers ||
+                          !curl_slist_append(headers.get(), "Content-Type: application/json")))
+        return std::unexpected(invalid);
+    auto ms = std::chrono::ceil<std::chrono::milliseconds>(budget.deadline - Clock::now()).count();
+    if (ms <= 0)
+        return std::unexpected(kTimeout);
+    Response response{{}, (pdf ? 64uz : 4uz) * 1024 * 1024};
+    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> client(curl_easy_init(), curl_easy_cleanup);
+    auto* handle = client.get();
+    const auto url =
+        pdf && !base->starts_with("http://127.0.0.1:") ? "https://arxiv.org" + path : *base + path;
+    if (!handle || curl_easy_setopt(handle, CURLOPT_URL, url.c_str()) != CURLE_OK ||
+        curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers.get()) != CURLE_OK ||
+        (!post.empty() && curl_easy_setopt(handle, CURLOPT_POSTFIELDS, post.c_str()) != CURLE_OK) ||
+        curl_easy_setopt(handle, CURLOPT_PROXY, "") != CURLE_OK ||
+        curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 0L) != CURLE_OK ||
+        curl_easy_setopt(handle, CURLOPT_USERAGENT, "paperbridge-cpp/0.1") != CURLE_OK ||
+        curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, static_cast<long>(ms)) != CURLE_OK ||
+        curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, receive) != CURLE_OK ||
+        curl_easy_setopt(handle, CURLOPT_WRITEDATA, &response) != CURLE_OK)
+        return std::unexpected(unavailable);
+    auto status = RoutedRequest(entry.name).send(handle, budget.stop, budget.deadline);
+    if (budget.stop.stop_requested())
+        return std::unexpected(kCancelled);
+    if (status == CURLE_OPERATION_TIMEDOUT || Clock::now() >= budget.deadline)
+        return std::unexpected(kTimeout);
+    if (pdf && response.overflow)
+        return std::unexpected(Failure{"pdf_too_large", "arXiv PDF exceeds 64 MiB."});
+    long code = 0;
+    if (status != CURLE_OK || curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &code) != CURLE_OK)
+        return std::unexpected(unavailable);
+    if (code == 401 || code == 403)
+        return std::unexpected(
+            Failure{"authorization_failed", "Check the selected provider's access permissions."});
+    if (code == 404)
+        return std::unexpected(Failure{"not_found", "No matching provider record."});
+    if (code == 429)
+        return std::unexpected(
+            Failure{"rate_limited", "Provider rate limit reached. Retry later."});
+    if (code != 200)
+        return std::unexpected(unavailable);
+    if (pdf) {
+        char* mime = nullptr;
+        if (curl_easy_getinfo(handle, CURLINFO_CONTENT_TYPE, &mime) != CURLE_OK || !mime ||
+            std::string_view(mime).substr(0, std::string_view(mime).find(';')) !=
+                "application/pdf" ||
+            !response.body.starts_with("%PDF-"))
+            return std::unexpected(Failure{"invalid_response", "Expected an arXiv PDF."});
+    }
+    return std::move(response.body);
+}
+
+} // namespace
+Outcome<std::string> arxivPdf(const std::string& id, ProviderBudget budget) {
+    if (id.empty() || arxivId(id) != id)
+        return std::unexpected(invalid);
+    std::string unused;
+    return fetch(Provider::Arxiv, "/pdf/" + id, budget, {}, unused, true);
+}
+
+Outcome<std::string> providerBody(Provider source, const std::string& path, ProviderBudget budget) {
+    if (adapter(source).auth != ProviderAuth::None)
+        return std::unexpected(invalid);
+    std::string unused;
+    return fetch(source, path, budget, {}, unused);
+}
+Outcome<nlohmann::json> providerJson(Provider source, const std::string& path,
+                                     ProviderBudget budget, const std::string& post) try {
+    std::string credential;
+    auto body = fetch(source, path, budget, post, credential);
+    if (!body)
+        return std::unexpected(body.error());
+    auto response = nlohmann::json::parse(
+        *body,
+        [&](int depth, nlohmann::json::parse_event_t, nlohmann::json& value) {
+            if (!credential.empty() && value.is_string() &&
+                value.get_ref<const std::string&>().contains(credential))
+                throw invalid;
+            if (depth > 48)
+                throw invalid;
+            return true;
+        },
+        false);
+    if (response.is_discarded())
+        return std::unexpected(invalid);
+    if (Clock::now() >= budget.deadline)
+        return std::unexpected(kTimeout);
+    return response;
+} catch (Failure error) {
+    return std::unexpected(error);
+}
+} // namespace paperbridge

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Model-check MergeFetchDecide.tla with TLC.
+# Model-check RouterPermits, PdfChild, BrowserTab, LibraryPages, CorpusImport, McpCalls,
+# CacheIndex and MergeFetchDecide.
 #
 # The main config must pass. Each seeded-bug and witness config must fail
 # on its expected invariant; any other outcome (pass, parse error, wrong
@@ -20,7 +21,6 @@ TLA_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 TLA_URL="https://github.com/tlaplus/tlaplus/releases/download/${TLA_VERSION}/tla2tools.jar"
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-spec="MergeFetchDecide.tla"
 
 sha256() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -60,8 +60,9 @@ trap 'rm -rf "$workdir"' EXIT
 
 failures=0
 
-# run_tlc <cfg> <expected invariant | "pass:<min distinct states>">
-# TLC exits 0 when no error is found and 12 on a safety violation.
+# run_tlc <cfg> <expected invariant | "live" | "pass:<min distinct states>">
+# TLC exits 0 when no error is found, 12 on a safety violation and 13 on a liveness
+# violation. It does not name a violated property, so a "live" config has only one.
 run_tlc() {
   local cfg="$1" expect="$2" log rc=0 start end workers=1 min=0
   if [[ "$expect" == pass:* ]]; then
@@ -71,7 +72,7 @@ run_tlc() {
   fi
   log="$workdir/${cfg%.cfg}.log"
   start=$(date +%s)
-  (cd "$here" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
+  (cd "$here" && java -XX:+UseParallelGC -Djava.io.tmpdir="$workdir" -cp "$jar" tlc2.TLC \
       -workers "$workers" -metadir "$workdir/meta-${cfg%.cfg}" \
       -config "$cfg" "$spec") >"$log" 2>&1 || rc=$?
   end=$(date +%s)
@@ -88,6 +89,15 @@ run_tlc() {
       return
     fi
     echo "FAIL  $cfg: exit $rc, distinct ${distinct:-?} (min $min), expected no error" >&2
+  elif [[ "$expect" == live ]]; then
+    local property
+    property="$(sed -n 's/^PROPERTY //p' "$here/$cfg")"
+    if [[ $rc -eq 13 && "$property" =~ ^[A-Za-z]+$ ]] && ! grep -q INVARIANT "$here/$cfg" \
+        && grep -q 'Temporal properties were violated' "$log"; then
+      echo "PASS  $cfg: rejected on $property as expected ($stats; $((end - start)) s)"
+      return
+    fi
+    echo "FAIL  $cfg: exit $rc, expected violation of ${property:-one property}" >&2
   else
     if [[ $rc -eq 12 ]] && grep -qE "^Error: Invariant ${expect} is violated\.$" "$log"; then
       echo "PASS  $cfg: rejected on $expect as expected ($stats; $depth; $((end - start)) s)"
@@ -98,6 +108,91 @@ run_tlc() {
   tail -40 "$log" >&2
   failures=$((failures + 1))
 }
+
+if [[ -z "${1:-}" || "${1:-}" == --router-only ]]; then
+  spec="RouterPermits.tla"
+  run_tlc RouterPermits_new.cfg pass:50
+  run_tlc RouterPermits_global.cfg GlobalBound
+  run_tlc RouterPermits_origin.cfg OriginBound
+  run_tlc RouterPermits_leak.cfg Conserved
+  run_tlc RouterPermits_requeue.cfg WaitOnce
+  run_tlc RouterPermits_stuck.cfg live
+  if [[ "${1:-}" == --router-only ]]; then
+    exit "$failures"
+  fi
+fi
+
+if [[ -z "${1:-}" || "${1:-}" == --pdf-only ]]; then
+  spec="PdfChild.tla"
+  run_tlc PdfChild_new.cfg pass:30
+  run_tlc PdfChild_leak.cfg NoOrphan
+  run_tlc PdfChild_early.cfg ValidOutput
+  if [[ "${1:-}" == --pdf-only ]]; then
+    exit "$failures"
+  fi
+fi
+
+if [[ -z "${1:-}" || "${1:-}" == --browser-only ]]; then
+  spec="BrowserTab.tla"
+  run_tlc BrowserTab_new.cfg pass:15
+  run_tlc BrowserTab_cancel.cfg NoOrphan
+  run_tlc BrowserTab_attach.cfg NoOrphan
+  run_tlc BrowserTab_hang.cfg live
+  if [[ "${1:-}" == --browser-only ]]; then
+    exit "$failures"
+  fi
+fi
+
+if [[ -z "${1:-}" || "${1:-}" == --library-only ]]; then
+  spec="LibraryPages.tla"
+  run_tlc LibraryPages_new.cfg pass:50
+  run_tlc LibraryPages_scope.cfg SameScope
+  run_tlc LibraryPages_abort.cfg CommittedOnly
+  run_tlc LibraryPages_version.cfg SameVersion
+  run_tlc LibraryPages_late.cfg OwnPage
+  run_tlc LibraryPages_hang.cfg live
+  if [[ "${1:-}" == --library-only ]]; then
+    exit "$failures"
+  fi
+fi
+
+if [[ -z "${1:-}" || "${1:-}" == --import-only ]]; then
+  spec="CorpusImport.tla"
+  run_tlc CorpusImport_new.cfg pass:200
+  run_tlc CorpusImport_noLock.cfg KeepImports
+  run_tlc CorpusImport_stale.cfg KeepImports
+  run_tlc CorpusImport_early.cfg NoDangling
+  run_tlc CorpusImport_dropFirst.cfg NoDangling
+  run_tlc CorpusImport_dropUnlocked.cfg NoDangling
+  run_tlc CorpusImport_reuse.cfg MergeCurrent
+  run_tlc CorpusImport_lockfile.cfg live
+  if [[ "${1:-}" == --import-only ]]; then
+    exit "$failures"
+  fi
+fi
+
+if [[ "${1:-}" != --index-only ]]; then
+  spec="McpCalls.tla"
+  run_tlc McpCalls_new.cfg pass:100
+  run_tlc McpCalls_late.cfg NoLateReply
+  run_tlc McpCalls_reuse.cfg KeepReplacement
+  run_tlc McpCalls_generation.cfg Fresh
+  run_tlc McpCalls_drop.cfg Tracked
+  run_tlc McpCalls_hang.cfg live
+  run_tlc McpCalls_starve.cfg live
+  if [[ "${1:-}" == --mcp-only ]]; then
+    exit "$failures"
+  fi
+fi
+
+spec="CacheIndex.tla"
+run_tlc CacheIndex_new.cfg pass:500
+run_tlc CacheIndex_noRollback.cfg Rollback
+run_tlc CacheIndex_noHash.cfg LiveOnly
+if [[ "${1:-}" == --index-only ]]; then
+  exit "$failures"
+fi
+spec="MergeFetchDecide.tla"
 
 # Design: must pass. The minimum distinct-state count catches a spec edit
 # that silently shrinks the explored space.
