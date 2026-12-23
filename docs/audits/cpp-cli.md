@@ -6,8 +6,8 @@ command in `cpp_path` and the differences in `cpp`.
 
 ## State
 
-36 of 49 Rust commands have a C++ path. Missing: `completions`, `update`, eight
-`config` commands and three `browser` commands. These outcomes of present
+45 of 49 Rust commands have a C++ path. Missing: `update` and three `browser`
+commands. These outcomes of present
 commands are also missing:
 
 - `papers search`: `--log-yams`, `--audit-jsonl`
@@ -22,7 +22,8 @@ commands are also missing:
 
 | Group | Commands |
 | --- | --- |
-| top level | `serve`, `status`, `skill` |
+| top level | `serve`, `status`, `skill`, `completions` |
+| `config` | `init`, `get`, `set`, `unset`, `check`, `path`, `snippet` |
 | `papers` | `search`, `open`, `quote`, `check`, `skill`, `list`, `add`, `remove`, `export`, `share`, `reindex`, `status`, `refs`, `cited-by`, `related`, `access`, `fetch`, `download` |
 | `library` | `search`, `collections`, `read` |
 | `item` | `create`, `update`, `validate`, `delete` |
@@ -48,6 +49,31 @@ commands are also missing:
 - `item update KEY` reads the version if none is given. `delete` needs it.
 - Usage errors exit 2. Failures exit 1 with `error`, `reason`, `retryable`, `try`.
 
+## Settings
+
+- `config init` reads an API key from a hidden prompt, `--key-file` or the saved
+  setting, asks Zotero for its user ID and saves both. It replaces
+  `resolve-user-id`, which printed the ID without saving it. Rust's `init`
+  wrote a file of defaults. C++ needs no such file.
+- `config check` replaces `validate` and `doctor`. It passes without Zotero, uses
+  no network, and exits 1 if it finds a problem. Settings that C++ does not read
+  are a note.
+- `config set` checks the value and changes only that text in the file: comments,
+  other settings and a symbolic link stay. The file becomes private (0600). On
+  macOS the file in use is changed, also in the older location.
+- Keys and private addresses are masked in `get`. `set KEY -` reads standard input,
+  so a key does not reach the shell history.
+- A key is sent only to `api.zotero.org`. Rust's `--api-base` has no equivalent.
+- With a damaged `config.toml`, `path`, `check` (which names the line), `snippet` and
+  `completions` work. `get`, `set`, `unset` and `init` refuse and change nothing.
+
+## Completions
+
+`paperbridge completions bash|fish|zsh` prints a script made from the parsed
+command tree, so it cannot miss a command. `tests/cpp/completions.py` runs it in
+real shells: bash 3.2 and zsh here, fish 4.6 in a container. Rust also had
+PowerShell and Elvish. They were not carried over because they could not be tested.
+
 ## Old names
 
 `src/cli/console.cpp` maps `paperseed ...`, `papers structure`, `papers query`,
@@ -66,7 +92,7 @@ switch.
 | Topic to page-anchored quote | 2 to 3 | - | 2 |
 | Library item to Vox chunks | 2 | - | 2, or 1 if the first match is right |
 | Rename a library item from its title | 4 | - | 2 |
-| Login name to working configuration | 2 | - | - |
+| API key to working configuration | 2 | - | 1 |
 
 ## Guide
 
@@ -89,7 +115,7 @@ its options.
 | Built CLI checked | yes; `tests/cpp/papers.py`, `cli_audit.py` |
 | JSON has IDs and state | yes |
 | Aliases hidden, with notice | yes |
-| Top-level sprawl | 7 entries; Rust has 12, of which `completions`, `update`, `config` and `browser` are still to come |
+| Top-level sprawl | 9 entries; Rust has 12, of which `update` and `browser` are still to come |
 
 Counts for the core jobs come from `cli_journeys.py`, sections "Now".
 

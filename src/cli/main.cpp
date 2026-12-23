@@ -1,4 +1,6 @@
 #include "changes.hpp"
+#include "completions.hpp"
+#include "config.hpp"
 #include "console.hpp"
 #include "mcp.hpp"
 #include "skill.hpp"
@@ -114,6 +116,9 @@ int showStatus(const LocalPolicy& policy, bool corpusOnly, bool json) {
     }
     if (library)
         allowed["library"]["mode"] = library->mode;
+    const bool connect = !library && permitted(Permission::Library);
+    if (connect)
+        allowed["library"]["try"] = {"paperbridge config init"};
     if (json) {
         // Nothing here was contacted. This says what commands may contact.
         const bool offline = !providers && !library && allowed.at("browser").at("allowed") == false;
@@ -126,6 +131,8 @@ int showStatus(const LocalPolicy& policy, bool corpusOnly, bool json) {
     std::cout << "Stored papers: " << count << '\n';
     for (const auto& [name, label, problem] : permissions)
         std::cout << label << ": " << (problem ? std::string("off. ") + problem : "on") << '\n';
+    if (connect)
+        std::cout << "Connect Zotero with paperbridge config init.\n";
     return 0;
 }
 
@@ -537,6 +544,12 @@ int main(int argc, char** argv) {
     collections->add_flag("--top-only", topOnly, "Only top-level collections");
 
     Changes changes(app);
+    Config config(app);
+    std::string shell;
+    auto* completions = app.add_subcommand("completions", "Print a shell completion script");
+    completions->add_option("SHELL", shell, "Shell to print it for")
+        ->required()
+        ->check(CLI::IsMember({"bash", "fish", "zsh"}));
     int limitMs = 0;
     for (auto* sub :
          {open, quote, draft, check, links[0], links[1], links[2], items, collections, read})
@@ -585,6 +598,13 @@ int main(int argc, char** argv) {
         std::cout << kSkill;
         return 0;
     }
+    // These work without a readable config.toml.
+    if (*completions) {
+        std::cout << completionScript(app, shell);
+        return 0;
+    }
+    if (const auto done = config.run(json))
+        return *done;
     if (*download) {
         auto policy = resolveGrimmoryPolicy();
         if (!policy)

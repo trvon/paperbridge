@@ -506,6 +506,27 @@ Outcome<Json> libraryDocument(const LibraryPolicy& policy, const Json& args, Lib
 
 } // namespace
 
+Outcome<KeyOwner> keyOwner(const std::string& base, const std::string& key,
+                           std::chrono::steady_clock::time_point deadline) {
+    LibrarySession session;
+    const auto reply =
+        get(LibraryPolicy{"cloud", base, key, true}, "/keys/current", {}, {session, {}, deadline});
+    if (!reply) {
+        const std::string_view code = reply.error().code;
+        if (code == unavailable.code || code == "not_found")
+            return std::unexpected(Failure{
+                "key_refused",
+                "Zotero did not accept the key, or did not answer. Check the key and try again."});
+        return std::unexpected(reply.error());
+    }
+    const auto id = reply->is_object() ? reply->find("userID") : reply->end();
+    if (!reply->is_object() || id == reply->end() || !id->is_number_unsigned() || *id == 0u)
+        return std::unexpected(malformed);
+    const auto writes = Json::json_pointer("/access/user/write");
+    return KeyOwner{std::to_string(id->get<std::uint64_t>()),
+                    reply->contains(writes) && reply->at(writes) == true};
+}
+
 Json backendInfo() {
     const auto policy = resolveLibraryPolicy();
     return {{"mode", policy ? policy->mode : "offline"},     {"read_library", policy.has_value()},

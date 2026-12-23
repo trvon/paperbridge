@@ -1,8 +1,8 @@
 #include <paperbridge/app/policy.hpp>
+#include <paperbridge/app/settings.hpp>
 
-#include <toml++/toml.hpp>
+#include "config_file.hpp"
 
-#include <charconv>
 #include <cstdlib>
 #include <string>
 
@@ -22,35 +22,6 @@ fs::path baseDirectory(const char* variable, const char* fallback) {
     }
     auto home = environmentPath("HOME");
     return home.is_absolute() ? home / fallback : fs::path{};
-}
-std::expected<toml::table, const char*> readConfig() {
-    auto config = environmentPath("PAPERBRIDGE_CONFIG");
-    const bool explicitConfig = !config.empty();
-    if (!explicitConfig) {
-        auto base = baseDirectory("XDG_CONFIG_HOME", ".config");
-        if (!base.empty()) {
-            config = base / "paperbridge/config.toml";
-#ifdef __APPLE__
-            // Where earlier versions keep it on macOS.
-            const auto home = environmentPath("HOME");
-            if (environmentPath("XDG_CONFIG_HOME").empty() && !fs::exists(config))
-                config = home / "Library/Application Support/paperbridge/config.toml";
-#endif
-        }
-    }
-    try {
-        if (explicitConfig || (!config.empty() && fs::exists(config))) {
-            if (!fs::is_regular_file(config)) {
-                return std::unexpected("Check PAPERBRIDGE_CONFIG. Expected a readable TOML file.");
-            }
-            return toml::parse_file(config.string());
-        }
-        return toml::table{};
-    } catch (const toml::parse_error&) {
-        return std::unexpected("Check config.toml syntax and file permissions.");
-    } catch (const fs::filesystem_error&) {
-        return std::unexpected("Check config.toml permissions.");
-    }
 }
 } // namespace
 
@@ -128,18 +99,9 @@ std::expected<LibraryPolicy, const char*> resolveLibraryPolicy() {
             : setting("PAPERBRIDGE_LOCAL_API_BASE", "local_api_base", "http://127.0.0.1:23119/api");
     while (base.ends_with('/'))
         base.pop_back();
-    constexpr std::string_view prefix = "http://127.0.0.1:";
-    const bool loopback = base.starts_with(prefix);
-    if (loopback) {
-        const auto* begin = base.data() + prefix.size();
-        const auto* end = base.data() + base.size();
-        unsigned port = 0;
-        auto [tail, ec] = std::from_chars(begin, end, port);
-        if (ec != std::errc{} || !port || port > 65535 ||
-            std::string_view(tail, end) != (cloud ? "" : "/api"))
-            return std::unexpected("Check numeric loopback port and path.");
-    } else if (!cloud || base != "https://api.zotero.org")
-        return std::unexpected("Use the official cloud API or numeric loopback desktop API.");
+    if (const auto* problem = zoteroBaseProblem(base, cloud))
+        return std::unexpected(problem);
+    const bool loopback = isLoopback(base);
     std::string key;
     if (cloud) {
         if (loopback) {
@@ -148,9 +110,7 @@ std::expected<LibraryPolicy, const char*> resolveLibraryPolicy() {
                 key = fixture;
         } else
             key = setting("PAPERBRIDGE_API_KEY", "api_key");
-        if (key.empty() || key.size() > 256 ||
-            key.find_first_not_of(
-                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") != key.npos)
+        if (!isZoteroKey(key))
             return std::unexpected("Set a valid key for the selected cloud endpoint.");
     }
     return LibraryPolicy{mode, base + (group ? "/groups/" : "/users/") + id, std::move(key), cloud};
@@ -173,11 +133,6 @@ std::expected<InstitutionPolicy, const char*> resolveInstitutionPolicy() {
     }
     if (policy.mode != "fallback" && policy.mode != "prefer")
         return std::unexpected("Set institution_access_mode to off, fallback or prefer.");
-    auto endpoint = [](std::string_view url) {
-        const auto authority = url.substr(0, url.find_first_of("/?#", 8));
-        return url.starts_with("https://") && authority.size() > 8 && !authority.contains('@') &&
-               url.find_first_of(" \\\r\n\t") == url.npos;
-    };
     auto kind = [](std::string_view url) {
         const auto host = url.substr(8, url.find_first_of("/?#", 8) - 8);
         if (host == "go.openathens.net")
@@ -191,7 +146,7 @@ std::expected<InstitutionPolicy, const char*> resolveInstitutionPolicy() {
     policy.gateway = setting("PAPERBRIDGE_INSTITUTION_GATEWAY_URL", "institution_gateway_url");
     auto legacy = setting("PAPERBRIDGE_INSTITUTION_ACCESS_URL", "institution_access_url");
     for (const auto* url : {&policy.resolver, &policy.gateway, &legacy})
-        if (!url->empty() && !endpoint(*url))
+        if (!url->empty() && !isHttpsEndpoint(*url))
             return std::unexpected(
                 "Institution URLs must be absolute HTTPS URLs without credentials.");
     if (!legacy.empty()) {

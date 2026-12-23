@@ -34,6 +34,14 @@ enum class LibraryRead { Items, Collections, Item, Fulltext, Pdf, Open };
 [[nodiscard]] Outcome<nlohmann::json> readLibrary(LibraryRead operation, const nlohmann::json& args,
                                                   LibraryBudget budget);
 
+struct KeyOwner {
+    std::string userId;
+    bool canWrite;
+};
+// Asks Zotero whose key this is.
+[[nodiscard]] Outcome<KeyOwner> keyOwner(const std::string& base, const std::string& key,
+                                         std::chrono::steady_clock::time_point deadline);
+
 struct LibraryWrite {
     const char* method = nullptr;
     std::string path;

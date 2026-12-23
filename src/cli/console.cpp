@@ -22,6 +22,12 @@ std::vector<std::string> nextSteps(std::string_view code) {
         return {"paperbridge papers list", "paperbridge papers search QUERY"};
     if (code == "invalid_input" || code == "invalid_change")
         return {help};
+    if (code == "invalid_config" || code == "config_unwritable")
+        return {"paperbridge config check", "paperbridge config path"};
+    if (code == "library_disabled")
+        return {"paperbridge config init", "paperbridge config check"};
+    if (code == "key_refused")
+        return {"paperbridge config init --key-file FILE"};
     if (code == "index_error")
         return {"paperbridge papers reindex"};
     if (code == "no_doi")
@@ -133,6 +139,9 @@ std::vector<std::string> currentRoute(std::vector<std::string> words) {
         {{"papers", "resolve-doi"}, {"papers", "check"}},
         {{"library", "query"}, {"library", "search"}},
         {{"library", "read-search"}, {"library", "read"}},
+        {{"config", "validate"}, {"config", "check"}},
+        {{"config", "doctor"}, {"config", "check"}},
+        {{"config", "resolve-user-id"}, {"config", "init", "--dry-run"}},
     };
     // --json can come before or between the command words.
     std::vector<std::string> flags, rest;

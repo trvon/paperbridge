@@ -40,6 +40,8 @@ class Grimmory(unittest.TestCase):
             "PAPERBRIDGE_CONFIG": str(self.config),
             "PAPERBRIDGE_GRIMMORY_USERNAME": "reader",
             "PAPERBRIDGE_GRIMMORY_PASSWORD": self.password,
+            # Only the catalog here may be contacted.
+            "PAPERBRIDGE_ALLOW_PROVIDERS": "0",
         }
         self.requests = []
         self.body = FEED

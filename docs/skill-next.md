@@ -17,7 +17,7 @@ Search papers, read them, quote them, and keep your own copies.
 
 ## Permissions
 
-Stored papers always work. The rest is set in `config.toml`:
+Stored papers always work. The rest is set with `paperbridge config set SETTING VALUE`:
 
 | Setting | Default | Allows |
 |---|---|---|
@@ -30,6 +30,20 @@ Stored papers always work. The rest is set in `config.toml`:
 `PAPERBRIDGE_ALLOW_PROVIDERS`, `_ZOTERO`, `_WRITES` and `_BROWSER` (`1` or `0`) and
 `PAPERBRIDGE_PDFTOTEXT` override the file. Do not turn on changes or the browser yourself. Ask
 the user. `paperbridge status` shows what is on.
+
+## Set up
+
+```bash
+paperbridge config init                      # connect Zotero: asks for an API key, finds the user ID
+paperbridge config check                     # find problems, offline
+paperbridge config get                       # all settings; keys are shown as <set>
+paperbridge config set core_api_key -        # read a secret from standard input
+paperbridge config unset core_api_key
+paperbridge config snippet claude            # or opencode, pi; --profile full for every tool
+source <(paperbridge completions zsh)        # or bash; fish: paperbridge completions fish | source
+```
+
+Do not print keys (`--show-secret`) or pass them as arguments. Ask the user to run `config init`.
 
 A damaged record in `corpus.json` is skipped and kept. `papers list` and `papers status` count
 them as `damaged_records`.
@@ -56,7 +70,7 @@ paperbridge library collections --top-only
 `diagnostics` lists the sources that were skipped or failed.
 
 Sources: `paperseed` (stored papers), `research`, `grimmory`, `arxiv`, `crossref`, `openalex`,
-`europe_pmc`, `dblp`, `openreview`, `pubmed`, `openlibrary`. These need a key: `hugging_face`,
+`europe_pmc`, `dblp`, `openreview`, `pubmed`, `openlibrary`, `hugging_face`. These need a key:
 `semantic_scholar`, `core`, `ads`, `scholarapi`.
 
 ## Read
