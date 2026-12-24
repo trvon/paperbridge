@@ -131,7 +131,7 @@ Outcome<Json> findPaper(const fs::path& root, std::string_view id) try {
             wanted.push_back(std::move(*known));
     }
     const Json *found = nullptr, *named = nullptr;
-    for (const auto& row : *catalog) {
+    for (const auto& row : **catalog) {
         const auto& paper = row.at("paper");
         const auto& metadata = paper.at("metadata");
         const auto& key = metadata.at("id").get_ref<const std::string&>();

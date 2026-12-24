@@ -4,6 +4,8 @@ url = https://github.com/trvon/zpdf.git
 revision = 27a51f6e96afbd297299a878568539d4d70c026c
 depth = 1
 patch_directory = zpdf
+# Spaces between words placed by position. Remove once the fork has it.
+diff_files = zpdf-word-spacing.patch
 
 [provide]
 zpdf = zpdf_dep

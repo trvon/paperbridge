@@ -1,12 +1,15 @@
 #pragma once
 #include <nlohmann/json.hpp>
+#include <memory>
 #include <paperbridge/app/grimmory.hpp>
 #include <paperbridge/app/providers.hpp>
 
 namespace paperbridge {
-// The usable rows of corpus.json. damaged receives the number of rows left out.
-[[nodiscard]] Outcome<nlohmann::json> loadCatalog(const std::filesystem::path& root,
-                                                  std::size_t* damaged = nullptr);
+// The usable rows of corpus.json. damaged receives the number of rows left out. A server gets the
+// same rows again until the file changes.
+using Catalog = std::shared_ptr<const nlohmann::json>;
+[[nodiscard]] Outcome<Catalog> loadCatalog(const std::filesystem::path& root,
+                                           std::size_t* damaged = nullptr);
 [[nodiscard]] Outcome<std::vector<CachedPaper>> cachedPapers(const std::filesystem::path& root,
                                                              std::stop_token stop = {});
 [[nodiscard]] Outcome<nlohmann::json> workspaceSearch(const SearchRequest& request);

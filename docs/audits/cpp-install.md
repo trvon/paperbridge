@@ -65,6 +65,13 @@ read one: a crash, a hang or 4 MiB of text ends the child, not the caller. zpdf 
 built in safe mode, with bounds checks.
 
 It opens files that need no password: RC4 (40 to 128 bits), AES-128 and AES-256.
+`subprojects/packagefiles/zpdf-word-spacing.patch` is applied to that revision.
+Many PDFs place each word by position and never show a space. The reader joined
+such words, and lost line breaks after a sideways move. It also kept the wrong
+font after `Q`. Against `pdftotext` on 2,389 papers, the mean share of matching words
+went from 94.1% to 97.9%, and papers under 90% from 332 to 40. Two papers lost more
+than 1%. The patch goes away once the fork has the change.
+
 zpdf's tests read files that pypdf encrypted. A file that needs a password gives
 `pdf_extraction_failed`.
 

@@ -85,7 +85,7 @@ int showStatus(const LocalPolicy& policy, bool corpusOnly, bool json) {
         if (!catalog) {
             return report(catalog.error(), json);
         }
-        count = catalog->size();
+        count = (*catalog)->size();
     }
     Json corpus{{"ready", present}, {"papers", count}};
     noteDamaged(corpus, damaged, json);
@@ -224,7 +224,7 @@ int listPapers(const LocalPolicy& policy, std::size_t limit, std::size_t offset,
         auto catalog = loadCatalog(policy.corpus, &damaged);
         if (!catalog)
             return report(catalog.error(), json);
-        rows = std::move(*catalog);
+        rows = **catalog;
     }
     Json hits = Json::array();
     for (auto n = offset; n < rows.size() && hits.size() < limit; ++n)
@@ -267,7 +267,7 @@ int exportPapers(const LocalPolicy& policy, const std::string& id, bool json) {
         auto catalog = loadCatalog(policy.corpus, &damaged);
         if (!catalog)
             return report(catalog.error(), json);
-        rows = std::move(*catalog);
+        rows = **catalog;
     }
     Json exported = Json::object();
     noteDamaged(exported, damaged, json);

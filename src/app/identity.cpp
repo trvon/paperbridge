@@ -130,7 +130,7 @@ Outcome<Json> openIdentified(const LocalPolicy& policy, const DocumentId& id, Op
             return std::unexpected(catalog.error());
         std::string key;
         int priority = -1;
-        for (const auto& row : *catalog) {
+        for (const auto& row : **catalog) {
             if (request.stop.stop_requested())
                 return std::unexpected(kCancelled);
             if (std::chrono::steady_clock::now() >= request.deadline)
@@ -154,7 +154,7 @@ Outcome<Json> openIdentified(const LocalPolicy& policy, const DocumentId& id, Op
             auto local = request;
             local.hitId = {};
             local.paperId = key;
-            auto result = openCatalog(policy, *catalog, local);
+            auto result = openCatalog(policy, **catalog, local);
             if (result) {
                 result->at("resolved").update(resolved);
                 return result;

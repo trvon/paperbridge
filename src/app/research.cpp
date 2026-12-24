@@ -1,6 +1,9 @@
 #include <algorithm>
+#include <chrono>
 #include <future>
 #include <map>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <tuple>
 #include <paperbridge/app/corpus.hpp>
@@ -9,6 +12,7 @@
 #include <paperbridge/app/pdf.hpp>
 #include <paperbridge/app/research.hpp>
 #include <paperbridge/app/vox.hpp>
+#include <sys/stat.h>
 
 namespace paperbridge {
 using Json = nlohmann::json;
@@ -292,7 +296,7 @@ Outcome<Json> openLocal(const LocalPolicy& policy, const OpenRequest& request) t
     auto catalog = loadCatalog(policy.corpus);
     if (!catalog)
         return std::unexpected(catalog.error());
-    return openCached(policy.corpus, std::move(*plan), request, *catalog);
+    return openCached(policy.corpus, std::move(*plan), request, **catalog);
 } catch (const Json::exception&) {
     return std::unexpected(kInvalidCorpus);
 } catch (const fs::filesystem_error&) {
@@ -315,20 +319,70 @@ Outcome<Json> openSnapshot(const OpenRequest& request) {
                 {"content_provenance", {{"origin", "grimmory_snapshot"}}}};
 }
 
-Outcome<Json> loadCatalog(const fs::path& root, std::size_t* damaged) {
-    auto manifest = loadFile(root / "corpus.json");
-    if (!manifest) {
-        return std::unexpected(manifest.error());
+namespace {
+// Tells whether a file is still the one that was read. Every writer renames a new file into place
+// or changes the times.
+struct Stamp {
+    dev_t device = 0;
+    ino_t node = 0;
+    off_t size = 0;
+    std::chrono::nanoseconds modified{}, changed{};
+    bool operator==(const Stamp&) const = default;
+
+    static std::optional<Stamp> of(const fs::path& file) {
+        struct stat info{};
+        if (lstat(file.c_str(), &info) != 0)
+            return std::nullopt;
+#ifdef __APPLE__
+        const auto &modified = info.st_mtimespec, &changed = info.st_ctimespec;
+#else
+        const auto &modified = info.st_mtim, &changed = info.st_ctim;
+#endif
+        auto time = [](const timespec& value) {
+            return std::chrono::seconds(value.tv_sec) + std::chrono::nanoseconds(value.tv_nsec);
+        };
+        return Stamp{info.st_dev, info.st_ino, info.st_size, time(modified), time(changed)};
     }
-    auto catalog = Json::parse(*manifest, nullptr, false);
-    if (!catalog.contains("papers") || !catalog.at("papers").is_array()) {
-        return std::unexpected(kInvalidCorpus);
+    // Two writes in one tick of the file system's clock look the same, so a fresh file is read
+    // again.
+    [[nodiscard]] bool settled() const {
+        const auto now = std::chrono::system_clock::now().time_since_epoch();
+        return now - std::max(modified, changed) > std::chrono::seconds(2);
     }
-    auto& rows = catalog.at("papers").get_ref<Json::array_t&>();
-    const auto left = std::erase_if(rows, [](const Json& row) { return !usableRecord(row); });
+};
+} // namespace
+
+Outcome<Catalog> loadCatalog(const fs::path& root, std::size_t* damaged) {
+    static std::mutex mutex;
+    static struct {
+        fs::path file;
+        Stamp stamp;
+        Catalog rows;
+        std::size_t damaged = 0;
+    } last;
+    const auto file = root / "corpus.json";
+    const std::scoped_lock lock(mutex);
+    const auto stamp = Stamp::of(file);
+    if (!last.rows || !stamp || last.file != file || last.stamp != *stamp) {
+        last.rows.reset();
+        auto manifest = loadFile(file);
+        if (!manifest)
+            return std::unexpected(manifest.error());
+        auto catalog = Json::parse(*manifest, nullptr, false);
+        if (!catalog.contains("papers") || !catalog.at("papers").is_array())
+            return std::unexpected(kInvalidCorpus);
+        auto& rows = catalog.at("papers").get_ref<Json::array_t&>();
+        const auto left = std::erase_if(rows, [](const Json& row) { return !usableRecord(row); });
+        auto loaded = std::make_shared<const Json>(std::move(catalog.at("papers")));
+        if (damaged)
+            *damaged = left;
+        if (stamp && stamp->settled() && Stamp::of(file) == stamp)
+            last = {file, *stamp, loaded, left};
+        return loaded;
+    }
     if (damaged)
-        *damaged = left;
-    return std::move(catalog.at("papers"));
+        *damaged = last.damaged;
+    return last.rows;
 }
 
 Outcome<std::vector<CachedPaper>> cachedPapers(const fs::path& root, std::stop_token stop) {
@@ -336,10 +390,11 @@ Outcome<std::vector<CachedPaper>> cachedPapers(const fs::path& root, std::stop_t
     if (!fs::exists(root / "corpus.json")) {
         return papers;
     }
-    auto catalog = loadCatalog(root);
-    if (!catalog) {
-        return std::unexpected(catalog.error());
+    const auto loaded = loadCatalog(root);
+    if (!loaded) {
+        return std::unexpected(loaded.error());
     }
+    const auto& catalog = *loaded;
     papers.reserve(catalog->size());
     for (const auto& entry : *catalog) {
         if (stop.stop_requested())

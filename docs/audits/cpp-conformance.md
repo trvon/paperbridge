@@ -86,11 +86,32 @@ Other programs were using the machine, so import and `open` quote CPU time.
 The release build links utf8proc, blake3 and pugixml statically and needs only
 macOS system libraries: 2.5 MB. See [the install](cpp-install.md).
 
-C++ is still slower per call in a session, and the gap grows with the library.
-Both programs take longer per call as `corpus.json` grows. C++ parses it on every call. In C++, building the
-`nlohmann::json` tree took about half of the sampled search time. The next step
-is a parser that reads only the needed fields. A cache would need a rule for
-detecting changes by other processes.
+These numbers are from before the server kept the rows of `corpus.json`.
+
+## Rows kept between calls, 2026-12-23
+
+C++ parsed `corpus.json` on every call. A server now keeps the parsed rows and
+uses them again while the file's device, inode, size, modification time and
+change time are the same. A file that changed in the last 2 seconds is always
+read again, because two writes in one clock tick can look alike.
+`test_a_server_sees_every_change` writes in place, by rename and with an old
+modification time.
+
+| Median MCP call | Rust | C++ before | C++ now |
+| --- | --- | --- | --- |
+| Search, 300 papers | 1.51 ms | 2.55 ms | 1.50 ms |
+| Open 4 MB text, 300 papers | 1.85 ms | 3.55 ms | 2.40 ms |
+| Search, 10,000 papers | 15.8 ms | 35.3 ms | 13.1 ms |
+| Open 4 MB text, 10,000 papers | 12.6 ms | 25.3 ms | 1.9 ms |
+
+300 papers: 240 calls, `profile_compare.py`. 10,000 papers: 60 calls, one record
+copied 10,000 times, indexes rebuilt by each program, same results from all three.
+Other programs were using the machine. The first call of a session still reads the
+file: search took 38.8 ms at 10,000 papers, Rust 20.0 ms.
+
+The test fails if the check of the file is removed, and if the change time is left
+out. The server runs one call at a time, so calls do not share the rows at the
+same moment.
 
 Broad queries can return different papers, not only a different order. Each
 source gives its best 10 by default. Rust picks them with BM25F, C++ by match

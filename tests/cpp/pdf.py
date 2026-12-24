@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -86,6 +87,59 @@ class Pdf(unittest.TestCase):
     def test_encrypted_without_a_password(self):
         result = self.stored(fixture.ENCRYPTED_RIVER_PDF)
         self.assertEqual(result["fulltext"]["content"], "Café river ecology.")
+
+    def test_a_server_sees_every_change(self):
+        """Rows are kept between calls, but never after corpus.json changed."""
+
+        def write(title, how):
+            self.row["paper"]["metadata"]["title"] = title
+            if how == "replaced":
+                other = self.root / "new.json"
+                other.write_text(json.dumps({"papers": [self.row]}))
+                other.replace(self.manifest)
+            else:
+                self.save()
+            if how == "old times":  # Same size and modification time.
+                os.utime(self.manifest, (1_000_000_000, 1_000_000_000))
+
+        with ref.server(BINARY, "core", self.home, self.env) as rpc:
+            rpc(
+                "initialize",
+                protocolVersion="2025-06-18",
+                capabilities={},
+                clientInfo={"name": "test", "version": "1"},
+            )
+            rpc("notifications/initialized")
+
+            def title():
+                args = {"hit_id": HIT, "want": ["metadata"]}
+                result = rpc("tools/call", name="open_paper", arguments=args)["result"]
+                return result["structuredContent"]["metadata"]["title"]
+
+            for how in ("in place", "replaced", "old times"):
+                write("aaaaa", how)
+                self.assertEqual(title(), "aaaaa", how)
+                time.sleep(2.2)
+                for _ in range(
+                    3
+                ):  # The first call keeps the rows, the others use them.
+                    self.assertEqual(title(), "aaaaa", how)
+                write("bbbbb", how)
+                self.assertEqual(title(), "bbbbb", how)
+
+    def test_words_placed_by_position(self):
+        # No space is shown. The second move is sideways, the third to the next line.
+        words = b"(Many) Tj 40 0 Td (river) Tj 32 0 Td (stu-) Tj -72 -14 Td (dies) Tj"
+        data = fixture.river_pdf(b"BT /F1 12 Tf 72 720 Td " + words + b" ET\n")
+        content = self.stored(data)["fulltext"]["content"]
+        self.assertEqual(content.split(), ["Many", "river", "studies"])
+
+    def test_font_after_a_restored_state(self):
+        # In F1 the code of A shows B. F2 does not exist.
+        text = b"BT /F1 12 Tf 72 720 Td q /F2 12 Tf (one ) Tj Q (AAA) Tj ET\n"
+        font = b"/Encoding << /Differences [65 /B] >> "
+        content = self.stored(fixture.river_pdf(text, font))["fulltext"]["content"]
+        self.assertEqual(content.split(), ["one", "BBB"])
 
     def test_built_in_reader_failures(self):
         good = fixture.river_pdf()

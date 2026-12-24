@@ -24,8 +24,10 @@ ENCRYPTED_RIVER_PDF = base64.b64decode(
 )
 
 
-def river_pdf():
-    text = b"BT /F1 12 Tf 72 720 Td (Caf\\351 river ecology.) Tj ET\n"
+RIVER = b"BT /F1 12 Tf 72 720 Td (Caf\\351 river ecology.) Tj ET\n"
+
+
+def river_pdf(text=RIVER, font=b"/Encoding /WinAnsiEncoding "):
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -33,7 +35,7 @@ def river_pdf():
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R "
             b"/Resources << /Font << /F1 4 0 R >> >> >>"
         ),
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica " + font + b">>",
         f"<< /Length {len(text)} >>\nstream\n".encode() + text + b"endstream",
     ]
     pdf = bytearray(b"%PDF-1.4\n")

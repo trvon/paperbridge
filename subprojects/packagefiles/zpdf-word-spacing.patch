@@ -1,0 +1,477 @@
+diff --git a/src/encoding.zig b/src/encoding.zig
+index 26c85aa..f94cc9a 100644
+--- a/src/encoding.zig
++++ b/src/encoding.zig
+@@ -316,6 +316,37 @@ pub const FontEncoding = struct {
+         return g;
+     }
+ 
++    /// Height of one em in text space. Type 3 glyph space is arbitrary, so the
++    /// size given with Tf says nothing there: its FontBBox does.
++    pub fn emText(self: *const FontEncoding) f64 {
++        if (!self.is_type3) return 1;
++        const height = @abs((self.metrics.ascender - self.metrics.descender) * self.font_matrix[3]);
++        return if (height > 0) height else @abs(self.font_matrix[3]) * 1000;
++    }
++
++    /// The advance of the glyph at data[i..], without its text.
++    pub fn nextAdvance(self: *const FontEncoding, data: []const u8, i: usize) ?struct { bytes: u8, width: f64, is_space_code: bool } {
++        if (i >= data.len) return null;
++        const code = self.readCharCode(data[i..]) orelse return null;
++        var text: []const u8 = "";
++        var buf: [4]u8 = undefined;
++        // Only the standard fonts look their widths up by character.
++        if (!self.has_widths and !self.is_composite) {
++            const len = std.unicode.utf8Encode(self.codepoint_map[@intCast(code.value & 0xFF)], &buf) catch 0;
++            text = buf[0..len];
++        }
++        return .{
++            .bytes = code.bytes_consumed,
++            .width = self.glyphWidth(code.value, text),
++            .is_space_code = code.bytes_consumed == 1 and code.value == 32,
++        };
++    }
++
++    /// The font says how wide its glyphs are, or is a standard font.
++    pub fn hasAdvances(self: *const FontEncoding) bool {
++        return self.has_widths or self.is_composite or self.std14_family != null;
++    }
++
+     /// Advance width in glyph space for a character code.
+     pub fn glyphWidth(self: *const FontEncoding, code: u32, text_utf8: []const u8) f64 {
+         if (self.is_composite) {
+diff --git a/src/geometry.zig b/src/geometry.zig
+index 22120a5..a3f327d 100644
+--- a/src/geometry.zig
++++ b/src/geometry.zig
+@@ -32,6 +32,154 @@ pub fn translate(tx: f64, ty: f64) Matrix {
+     return .{ 1, 0, 0, 1, tx, ty };
+ }
+ 
++fn length(x: f64, y: f64) f64 {
++    return @sqrt(x * x + y * y);
++}
++
++/// Follows the text position through a content stream, to tell whether shown
++/// text continues the word before it. Many producers place each word with Td
++/// or Tm and never show a space.
++pub const TextPen = struct {
++    ctm: Matrix = identity,
++    tm: Matrix = identity,
++    tlm: Matrix = identity,
++    size: f64 = 0,
++    leading: f64 = 0,
++    char_spacing: f64 = 0,
++    word_spacing: f64 = 0,
++    horizontal_scale: f64 = 1,
++    saved: [32]Saved = undefined,
++    depth: usize = 0,
++    /// The text shown last. Null at the start and after a written line break.
++    last: ?Shown = null,
++
++    const Saved = struct { ctm: Matrix, size: f64, leading: f64, char_spacing: f64, word_spacing: f64, horizontal_scale: f64 };
++    const Shown = struct {
++        /// End of the baseline, or its start if the advance is unknown.
++        point: [2]f64,
++        /// Unit vector along the baseline.
++        along: [2]f64,
++        em: f64,
++        /// How far the text went. Null if the font does not say.
++        advance: ?f64,
++        vertical: bool,
++    };
++
++    /// Applies an operator that moves text or changes its advance.
++    pub fn operator(self: *TextPen, op: []const u8, operands: anytype) void {
++        const n = operands.len;
++        if (op.len == 1) switch (op[0]) {
++            'q' => {
++                if (self.depth < self.saved.len) self.saved[self.depth] = .{
++                    .ctm = self.ctm,
++                    .size = self.size,
++                    .leading = self.leading,
++                    .char_spacing = self.char_spacing,
++                    .word_spacing = self.word_spacing,
++                    .horizontal_scale = self.horizontal_scale,
++                };
++                self.depth += 1;
++            },
++            'Q' => if (self.depth > 0) {
++                self.depth -= 1;
++                if (self.depth < self.saved.len) {
++                    const saved = self.saved[self.depth];
++                    self.ctm = saved.ctm;
++                    self.size = saved.size;
++                    self.leading = saved.leading;
++                    self.char_spacing = saved.char_spacing;
++                    self.word_spacing = saved.word_spacing;
++                    self.horizontal_scale = saved.horizontal_scale;
++                }
++            },
++            '\'' => self.nextLine(),
++            '"' => {
++                if (n >= 3) {
++                    self.word_spacing = operands[0].asNumber();
++                    self.char_spacing = operands[1].asNumber();
++                }
++                self.nextLine();
++            },
++            else => {},
++        };
++        if (op.len != 2) return;
++        if (op[0] == 'c' and op[1] == 'm' and n >= 6) self.ctm = mul(matrix(operands[n - 6 ..]), self.ctm);
++        if (op[0] == 'B' and op[1] == 'T') self.setLine(identity);
++        if (op[0] != 'T') return;
++        switch (op[1]) {
++            'f' => if (n >= 2) {
++                self.size = operands[1].asNumber();
++            },
++            'c' => if (n >= 1) {
++                self.char_spacing = operands[0].asNumber();
++            },
++            'w' => if (n >= 1) {
++                self.word_spacing = operands[0].asNumber();
++            },
++            'z' => if (n >= 1) {
++                self.horizontal_scale = operands[0].asNumber() / 100.0;
++            },
++            'L' => if (n >= 1) {
++                self.leading = operands[0].asNumber();
++            },
++            'd', 'D' => if (n >= 2) {
++                if (op[1] == 'D') self.leading = -operands[1].asNumber();
++                self.setLine(mul(translate(operands[0].asNumber(), operands[1].asNumber()), self.tlm));
++            },
++            'm' => if (n >= 6) self.setLine(matrix(operands[n - 6 ..])),
++            '*' => self.nextLine(),
++            else => {},
++        }
++    }
++
++    fn matrix(operands: anytype) Matrix {
++        var m: Matrix = undefined;
++        for (&m, 0..) |*value, i| value.* = operands[i].asNumber();
++        return m;
++    }
++
++    fn setLine(self: *TextPen, m: Matrix) void {
++        self.tlm = m;
++        self.tm = m;
++    }
++
++    fn nextLine(self: *TextPen) void {
++        self.setLine(mul(translate(0, -self.leading), self.tlm));
++    }
++
++    /// Call before text is shown. Returns the line break or space that belongs
++    /// between it and the text before it. `em_text` is 1 except in Type 3 fonts.
++    pub fn begin(self: *const TextPen, em_text: f64) ?u8 {
++        const last = self.last orelse return null;
++        const trm = mul(self.tm, self.ctm);
++        const dx = trm[4] - last.point[0];
++        const dy = trm[5] - last.point[1];
++        // A small superscript after normal text is not a new line.
++        const em = @max(last.em, em_text * @abs(self.size) * length(trm[2], trm[3]));
++        const along = dx * last.along[0] + dy * last.along[1];
++        const across = dy * last.along[0] - dx * last.along[1];
++        if (@abs(if (last.vertical) along else across) > 0.7 * em) return '\n';
++        const advance = last.advance orelse return null;
++        // A word space is at least about 0.2 em. Kerning is less. Text that
++        // starts before the last text did is another cell or column.
++        return if (along > 0.15 * em or along < -advance - 0.5 * em) ' ' else null;
++    }
++
++    /// Call after text is shown, with its advance in text space if known.
++    pub fn end(self: *TextPen, advance: ?f64, em_text: f64, vertical: bool) void {
++        if (advance) |tx| self.tm = mul(translate(tx, 0), self.tm);
++        const trm = mul(self.tm, self.ctm);
++        const len = length(trm[0], trm[1]);
++        self.last = .{
++            .point = .{ trm[4], trm[5] },
++            .along = if (len > 0) .{ trm[0] / len, trm[1] / len } else .{ 1, 0 },
++            .em = em_text * @abs(self.size) * length(trm[2], trm[3]),
++            .advance = if (advance) |tx| @abs(tx) * len else null,
++            .vertical = vertical,
++        };
++    }
++};
++
+ /// Axis-aligned box of the rectangle [x0,x1] x [y0,y1] under m.
+ pub fn boxOf(m: Matrix, x0: f64, y0: f64, x1: f64, y1: f64) [4]f64 {
+     const corners = [_][2]f64{ apply(m, x0, y0), apply(m, x1, y0), apply(m, x0, y1), apply(m, x1, y1) };
+diff --git a/src/root.zig b/src/root.zig
+index 340c048..c18eebc 100644
+--- a/src/root.zig
++++ b/src/root.zig
+@@ -2069,6 +2069,8 @@ const ExtractionMode = union(enum) {
+     stream: struct {
+         resources: ?Object.Dict,
+         ctx: ?*const ExtractionContext,
++        /// Position on entry. Form XObjects continue from the caller's.
++        pen: ?*geometry.TextPen = null,
+     },
+     /// Collect spans with bounding boxes
+     bounds: *interpreter.SpanCollector,
+@@ -2167,16 +2169,22 @@ fn extractContentStream(
+     var operand_count: usize = 0;
+ 
+     var current_font: ?*const encoding.FontEncoding = null;
+-    var prev_x: f64 = 0;
+-    var prev_y: f64 = 0;
+     var current_x: f64 = 0;
+     var current_y: f64 = 0;
+     var font_size: f64 = 12;
+-    // Track the font size of the last shown text for newline threshold.
+-    // Superscripts/subscripts switch to a smaller Tf *before* their Tm, so
+-    // using raw font_size would make the threshold too small and produce
+-    // spurious newlines for every super/subscript.
+-    var last_text_font_size: f64 = 12;
++    // Where text lands, to tell a new line or word from one that goes on.
++    var pen: geometry.TextPen = .{};
++    if (mode == .stream) {
++        if (mode.stream.pen) |entry| pen = entry.*;
++    }
++    defer if (mode == .stream) {
++        if (mode.stream.pen) |entry| entry.last = pen.last;
++    };
++
++    // The font belongs to the graphics state, so Q brings the earlier one back.
++    var saved_fonts: [32]?*const encoding.FontEncoding = undefined;
++    var saved_sizes: [32]f64 = undefined;
++    var depth: usize = 0;
+ 
+     var key_buf: [256]u8 = undefined;
+ 
+@@ -2191,7 +2199,23 @@ fn extractContentStream(
+ 
+         // token is an operator
+         const op = token.operator;
++        if (mode != .bounds) pen.operator(op, operands[0..operand_count]);
+         if (op.len > 0) switch (op[0]) {
++            'q' => if (op.len == 1) {
++                if (depth < saved_fonts.len) {
++                    saved_fonts[depth] = current_font;
++                    saved_sizes[depth] = font_size;
++                }
++                depth += 1;
++            },
++            'Q' => if (op.len == 1 and depth > 0) {
++                depth -= 1;
++                if (depth < saved_fonts.len) {
++                    current_font = saved_fonts[depth];
++                    font_size = saved_sizes[depth];
++                    if (mode == .bounds) mode.bounds.setFontSize(font_size);
++                }
++            },
+             'B' => switch (mode) {
+                 .stream => if (op.len == 2 and op[1] == 'T') {},
+                 .bounds => {},
+@@ -2222,7 +2246,7 @@ fn extractContentStream(
+             'D' => switch (mode) {
+                 .stream => |s| if (op.len == 2 and op[1] == 'o') {
+                     if (operand_count >= 1 and operands[0] == .name) {
+-                        try handleDoOperator(operands[0].name, s.resources, s.ctx, writer);
++                        try handleDoOperator(operands[0].name, s.resources, s.ctx, &pen, writer);
+                     }
+                 },
+                 .bounds, .structured => {},
+@@ -2239,18 +2263,7 @@ fn extractContentStream(
+                 },
+                 'd', 'D' => if (operand_count >= 2) {
+                     switch (mode) {
+-                        .stream => {
+-                            const wmode = if (current_font) |f| f.wmode else 0;
+-                            const displacement = if (wmode == 1) operands[0].asNumber() else operands[1].asNumber();
+-                            // Use max(font_size, last_text_font_size) so that a small
+-                            // superscript font doesn't shrink the line-break threshold
+-                            // below the displacement used for super/subscript positioning.
+-                            const ref_size = @max(font_size, last_text_font_size);
+-                            if (@abs(displacement) > ref_size * 0.7 and prev_y != 0) {
+-                                try writer.writeByte('\n');
+-                            }
+-                            prev_y = operands[1].asNumber();
+-                        },
++                        .stream => {},
+                         .bounds => |collector| {
+                             current_x += operands[0].asNumber();
+                             current_y += operands[1].asNumber();
+@@ -2262,17 +2275,7 @@ fn extractContentStream(
+                 },
+                 'm' => if (operand_count >= 6) {
+                     switch (mode) {
+-                        .stream => {
+-                            const wmode = if (current_font) |f| f.wmode else 0;
+-                            const new_pos = if (wmode == 1) operands[4].asNumber() else operands[5].asNumber();
+-                            const prev_pos = if (wmode == 1) prev_x else prev_y;
+-                            const ref_size = @max(font_size, last_text_font_size);
+-                            if (@abs(new_pos - prev_pos) > ref_size * 0.7 and prev_pos != 0) {
+-                                try writer.writeByte('\n');
+-                            }
+-                            prev_x = operands[4].asNumber();
+-                            prev_y = operands[5].asNumber();
+-                        },
++                        .stream => {},
+                         .bounds => |collector| {
+                             current_x = operands[4].asNumber();
+                             current_y = operands[5].asNumber();
+@@ -2283,18 +2286,22 @@ fn extractContentStream(
+                     }
+                 },
+                 '*' => switch (mode) {
+-                    .stream => try writer.writeByte('\n'),
++                    .stream => {
++                        try writer.writeByte('\n');
++                        pen.last = null;
++                    },
+                     .bounds => |collector| try collector.flush(),
+                     .structured => {},
+                 },
+                 'j' => if (operand_count >= 1) {
+                     switch (mode) {
+                         .stream => {
++                            if (separator(&pen, operands[0], current_font)) |c| try writer.writeByte(c);
+                             try writeTextWithFont(operands[0], current_font, writer);
+-                            last_text_font_size = font_size;
+                         },
+                         .bounds => |collector| try writeTextWithFont(operands[0], current_font, collector),
+                         .structured => |extractor| {
++                            if (separator(&pen, operands[0], current_font) != null) try extractor.addSeparator();
+                             text_pos = 0;
+                             writeTextToBuffer(operands[0], current_font, &text_buf, &text_pos);
+                             if (text_pos > 0) try extractor.addText(text_buf[0..text_pos]);
+@@ -2304,11 +2311,12 @@ fn extractContentStream(
+                 'J' => if (operand_count >= 1) {
+                     switch (mode) {
+                         .stream => {
++                            if (separator(&pen, operands[0], current_font)) |c| try writer.writeByte(c);
+                             try writeTJArrayWithFont(operands[0], current_font, writer);
+-                            last_text_font_size = font_size;
+                         },
+                         .bounds => |collector| try writeTJArrayToCollector(operands[0], current_font, collector),
+                         .structured => |extractor| {
++                            if (separator(&pen, operands[0], current_font) != null) try extractor.addSeparator();
+                             text_pos = 0;
+                             writeTJArrayToBuffer(operands[0], current_font, &text_buf, &text_pos);
+                             if (text_pos > 0) try extractor.addText(text_buf[0..text_pos]);
+@@ -2321,14 +2329,16 @@ fn extractContentStream(
+                 switch (mode) {
+                     .stream => {
+                         try writer.writeByte('\n');
++                        pen.last = null;
++                        _ = separator(&pen, operands[0], current_font);
+                         try writeTextWithFont(operands[0], current_font, writer);
+-                        last_text_font_size = font_size;
+                     },
+                     .bounds => |collector| {
+                         try collector.flush();
+                         try writeTextWithFont(operands[0], current_font, collector);
+                     },
+                     .structured => |extractor| {
++                        if (separator(&pen, operands[0], current_font) != null) try extractor.addSeparator();
+                         text_pos = 0;
+                         writeTextToBuffer(operands[0], current_font, &text_buf, &text_pos);
+                         if (text_pos > 0) try extractor.addText(text_buf[0..text_pos]);
+@@ -2339,14 +2349,16 @@ fn extractContentStream(
+                 switch (mode) {
+                     .stream => {
+                         try writer.writeByte('\n');
++                        pen.last = null;
++                        _ = separator(&pen, operands[2], current_font);
+                         try writeTextWithFont(operands[2], current_font, writer);
+-                        last_text_font_size = font_size;
+                     },
+                     .bounds => |collector| {
+                         try collector.flush();
+                         try writeTextWithFont(operands[2], current_font, collector);
+                     },
+                     .structured => |extractor| {
++                        if (separator(&pen, operands[2], current_font) != null) try extractor.addSeparator();
+                         text_pos = 0;
+                         writeTextToBuffer(operands[2], current_font, &text_buf, &text_pos);
+                         if (text_pos > 0) try extractor.addText(text_buf[0..text_pos]);
+@@ -2360,6 +2372,33 @@ fn extractContentStream(
+     }
+ }
+ 
++/// Moves the pen over a shown string or TJ array. Returns what separates it
++/// from the text before it, if anything does.
++fn separator(pen: *geometry.TextPen, operand: interpreter.Operand, font: ?*const encoding.FontEncoding) ?u8 {
++    const em_text = if (font) |f| f.emText() else 1;
++    const break_byte = pen.begin(em_text);
++    const items: []const interpreter.Operand = if (operand == .array) operand.array else &.{operand};
++    // Without real widths the end of the text is a guess, so only a new line counts.
++    var known = font != null and font.?.wmode == 0 and font.?.hasAdvances();
++    var width: f64 = 0;
++    for (items) |item| switch (item) {
++        .string, .hex_string => |data| if (known) {
++            const enc = font.?;
++            var i: usize = 0;
++            while (enc.nextAdvance(data, i)) |g| {
++                i += g.bytes;
++                width += g.width * enc.font_matrix[0] * pen.size + pen.char_spacing;
++                if (g.is_space_code) width += pen.word_spacing;
++            }
++        },
++        .number => |n| width -= n / 1000.0 * pen.size,
++        else => {},
++    };
++    if (!std.math.isFinite(width)) known = false;
++    pen.end(if (known) width * pen.horizontal_scale else null, em_text, if (font) |f| f.wmode == 1 else false);
++    return break_byte;
++}
++
+ /// Graphics state used by the glyph interpreter (the part of the PDF
+ /// graphics state that affects where text lands).
+ const GlyphState = struct {
+@@ -2656,6 +2695,7 @@ fn handleDoOperator(
+     xobject_name: []const u8,
+     resources: ?Object.Dict,
+     maybe_ctx: ?*const ExtractionContext,
++    pen: *geometry.TextPen,
+     writer: anytype,
+ ) anyerror!void {
+     // No context means XObject resolution is unavailable; skip silently
+@@ -2737,9 +2777,24 @@ fn handleDoOperator(
+         .forms = ctx.forms,
+     };
+ 
++    var form_pen = geometry.TextPen{ .ctm = pen.ctm, .last = pen.last };
++    if (xobj_resolved.dict.getArray("Matrix")) |m| {
++        if (m.len == 6) {
++            var mat: geometry.Matrix = undefined;
++            for (m, 0..) |v, idx| mat[idx] = switch (v) {
++                .integer => |n| @floatFromInt(n),
++                .real => |n| n,
++                else => geometry.identity[idx],
++            };
++            form_pen.ctm = geometry.mul(mat, pen.ctm);
++        }
++    }
++    defer pen.last = form_pen.last;
++
+     extractContentStream(form_content, .{ .stream = .{
+         .resources = form_resources,
+         .ctx = &child_ctx,
++        .pen = &form_pen,
+     } }, ctx.font_cache, ctx.page_num, ctx.scratch_allocator, writer) catch |err| {
+         if (err == error.OutOfMemory) return err;
+         // Domain errors (corrupt/unsupported stream): skip silently
+diff --git a/src/structtree.zig b/src/structtree.zig
+index f939517..2763008 100644
+--- a/src/structtree.zig
++++ b/src/structtree.zig
+@@ -480,6 +480,14 @@ pub const MarkedContentExtractor = struct {
+         }
+     }
+ 
++    /// Ends the word before, unless the text already does.
++    pub fn addSeparator(self: *MarkedContentExtractor) !void {
++        const mcid = self.currentMcid() orelse return;
++        const buf = self.content_by_mcid.getPtr(mcid) orelse return;
++        const text = buf.items;
++        if (text.len > 0 and !std.ascii.isWhitespace(text[text.len - 1])) try buf.append(self.allocator, ' ');
++    }
++
+     /// Get text for an MCID
+     pub fn getTextForMcid(self: *const MarkedContentExtractor, mcid: i32) ?[]const u8 {
+         if (self.content_by_mcid.get(mcid)) |buf| {
