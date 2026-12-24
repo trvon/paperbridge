@@ -51,6 +51,8 @@ struct SearchDetail {
     bool full = false;
     std::size_t abstractMaxChars = 280;
 };
+// Cut to the asked length, counted in characters. 0 keeps everything.
+void cutAbstract(std::string& text, SearchDetail detail);
 using ProviderWindow = std::vector<ProviderHit>;
 // Parse one upstream record. Malformed records throw.
 [[nodiscard]] ProviderHit openAlexHit(const nlohmann::json& row, SearchDetail detail);

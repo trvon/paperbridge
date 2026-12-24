@@ -116,6 +116,52 @@ class Papers(unittest.TestCase):
         (hit,) = self.call("papers", "search", "sediment", "--cache", "only")["hits"]
         self.assertEqual(hit["hit_id"], f"paperseed:{key}")
 
+    def test_search_describes_each_paper(self):
+        abstract = "<h4>Aim</h4>Mean flow\n  was p < 0.05\u00e9 in   spring."
+        extra = {
+            "abstract_note": abstract,
+            "venue": "J" * 130,
+            "url": "https://x.org/a",
+        }
+        names = {"authors": ["Ada Lo", "Bo Li", "Cy Po", "Di Ru"]}
+        self.add(meta=META | extra | names | {"creators": []})
+        self.add(
+            "b.txt", "Other sediment text.", {"title": "Bare sediment \x1b[31mnote"}
+        )
+        stored = ("papers", "search", "sediment", "--cache", "only")
+        for words in (stored, (*stored[:3], "--sources", "paperseed")):
+            rich, bare = sorted(self.call(*words)["hits"], key=len, reverse=True)
+            self.assertEqual(rich["venue"], "J" * 119 + "\u2026")
+            self.assertEqual(rich["truncation"], {"title": False, "authors": True})
+            self.assertEqual(rich["authors"], names["authors"][:3])
+            self.assertFalse({"abstract", "url"} & rich.keys())
+            self.assertFalse({"abstract", "venue", "year", "truncation"} & bare.keys())
+            page = self.call(*words, "--detail", "full")
+            self.assertEqual(page["detail"], "full")
+            full = next(hit for hit in page["hits"] if hit["hit_id"] == rich["hit_id"])
+            self.assertEqual(
+                full["abstract"], "Aim Mean flow was p < 0.05\u00e9 in spring."
+            )
+            self.assertEqual(
+                (full["venue"], full["url"]), ("J" * 130, "https://x.org/a")
+            )
+            self.assertEqual(full["authors"], names["authors"])
+        for limit, shown in (
+            ("26", "Aim Mean flow was p < 0.05"),
+            ("27", "Aim Mean flow was p < 0.05\u00e9"),
+        ):
+            page = self.call(*stored, "--detail", "full", "--abstract-max-chars", limit)
+            self.assertIn(shown, [hit.get("abstract") for hit in page["hits"]])
+        lines = self.run_cli(*stored).stdout.splitlines()
+        self.assertIn(
+            "    Ada Lo; Bo Li; Cy Po et al. | 2021 | " + "J" * 119 + "\u2026", lines
+        )
+        self.assertEqual(len(lines), 3)
+        self.assertNotIn("\x1b", "".join(lines))
+        self.assertIn(
+            "    Aim Mean flow", self.run_cli(*stored, "--detail", "full").stdout
+        )
+
     def test_metadata_and_every_id(self):
         key = self.add()
         (hit,) = self.call("papers", "list")["hits"]

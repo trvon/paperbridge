@@ -138,11 +138,23 @@ Json compactHit(ProviderHit& hit, Provider source, const std::string& id) {
     return result;
 }
 
+void cutAbstract(std::string& text, SearchDetail detail) {
+    std::size_t count = 0;
+    for (std::size_t i = 0; detail.abstractMaxChars && i < text.size(); ++i)
+        if ((static_cast<unsigned char>(text[i]) & 0xc0) != 0x80 &&
+            ++count > detail.abstractMaxChars) {
+            text.resize(i);
+            return;
+        }
+}
+
 namespace {
 Json project(Candidate& candidate, SearchDetail detail) {
     auto& hit = candidate.hit;
     auto result = compactHit(hit, candidate.source, candidate.id);
     result["match"] = matchInfo(candidate.kind, candidate.score);
+    if (!hit.venue.empty())
+        result["venue"] = hit.venue;
     if (!detail.full)
         return result;
     if (!hit.workType.empty())
@@ -153,8 +165,6 @@ Json project(Candidate& candidate, SearchDetail detail) {
                              {"isbn", &hit.isbn}})
         if (!id->empty())
             result[field] = *id;
-    if (!hit.venue.empty())
-        result["venue"] = hit.venue;
     if (!hit.url.empty())
         result["url"] = hit.url;
     if (!hit.pdf.empty())
@@ -167,16 +177,7 @@ Json project(Candidate& candidate, SearchDetail detail) {
         result["relevance_score"] = *hit.relevance;
     if (!hit.abstractText.empty()) {
         auto& text = hit.abstractText;
-        if (detail.abstractMaxChars) {
-            size_t count = 0;
-            for (size_t i = 0; i < text.size(); ++i) {
-                if ((static_cast<unsigned char>(text[i]) & 0xc0) != 0x80 &&
-                    ++count > detail.abstractMaxChars) {
-                    text.resize(i);
-                    break;
-                }
-            }
-        }
+        cutAbstract(text, detail);
         result["abstract"] = std::move(text);
     }
     return result;

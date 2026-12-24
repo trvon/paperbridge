@@ -32,6 +32,7 @@ struct CachedPaper {
     bool bodyMatch = false;
     std::vector<std::string> authors{};
     std::string year{}, venue{}, url{};
+    std::string abstractText{}; // Only if the caller asked for abstracts.
 };
 
 struct SearchHit {

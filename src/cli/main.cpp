@@ -34,6 +34,34 @@ namespace fs = std::filesystem;
 
 using console::report;
 
+// Metadata comes from outside. Keep it on one line and away from the terminal's controls.
+std::string oneLine(std::string text) {
+    for (char& c : text)
+        if (static_cast<unsigned char>(c) < ' ' || c == '\x7f')
+            c = ' ';
+    return text;
+}
+
+// Under a title: who, when and where, then the abstract if it was asked for.
+void describeHit(const Json& hit) {
+    std::vector<std::string> parts;
+    const auto authors = hit.value("authors", Json::array());
+    std::string names;
+    for (std::size_t n = 0; n < std::min(authors.size(), 3uz); ++n)
+        names += (n ? "; " : "") + authors[n].get<std::string>();
+    if (authors.size() > 3 || hit.value("truncation", Json::object()).value("authors", false))
+        names += " et al.";
+    for (auto& part : {names, hit.value("year", ""), hit.value("venue", "")})
+        if (!part.empty())
+            parts.push_back(oneLine(part));
+    for (std::size_t n = 0; n < parts.size(); ++n)
+        std::cout << (n ? " | " : "    ") << parts[n];
+    if (!parts.empty())
+        std::cout << '\n';
+    if (const auto text = hit.value("abstract", ""); !text.empty())
+        std::cout << "    " << oneLine(text) << '\n';
+}
+
 int printSearch(Outcome<Json> page, bool json, bool mixed, bool remote = false) {
     if (!page)
         return report(page.error(), json);
@@ -58,7 +86,8 @@ int printSearch(Outcome<Json> page, bool json, bool mixed, bool remote = false) 
             std::cout << hit.at("hit_id").get<std::string>() << "  ";
         else
             std::cout << "grimmory  ";
-        std::cout << hit.at("title").get<std::string>() << '\n';
+        std::cout << oneLine(hit.at("title").get<std::string>()) << '\n';
+        describeHit(hit);
     }
     if (remote && page->contains("next_offset"))
         std::cerr << "Continue with --offset " << page->at("next_offset") << '\n';
@@ -749,12 +778,14 @@ int main(int argc, char** argv) {
                 grimmory && sources.size() == 2 && std::ranges::contains(sources, "paperseed");
             Outcome<Json> page;
             if (local || mixed) {
-                page = mixed ? federatedSearch(*policy, query, Snapshots::Configured)
-                             : localSearch(*policy, query);
+                const SearchDetail shown{detail == "full", abstractChars};
+                page = mixed ? federatedSearch(*policy, query, Snapshots::Configured,
+                                               {.detail = shown})
+                             : localSearch(*policy, query, shown);
                 if (page) {
                     if (cache == "only" && sources.empty())
                         noteSource(*page, "sources_skipped", "research", "yams_not_ready");
-                    finishPage(*page, {});
+                    finishPage(*page, shown);
                 }
             } else {
                 Json args = {{"query", query.query},

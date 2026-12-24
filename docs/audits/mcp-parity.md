@@ -660,6 +660,16 @@ symbolizer warning when `PATH` is cleared, which fails tests that expect
 empty stderr. Run the suites through a wrapper that sets
 `ASAN_OPTIONS=symbolize=0:detect_leaks=0`. Leaks were not checked.
 
+## Search fields that differ on purpose, 2026-12-23
+
+Not in Rust, for `search_papers` and `papers search`:
+
+- Compact hits have `venue`. One over 120 characters is cut and ends in `…`.
+  `truncation` covers only title and authors, as in Rust, so the schema is the same.
+- `detail=full` returns the abstract of a stored paper without markup.
+
+The probes that show this already differed, so the counts do not change.
+
 ## Implementation order
 
 | Dependency | Tool contracts to verify |

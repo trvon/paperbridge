@@ -60,12 +60,13 @@ stored paper's ID or its first characters (4 or more), a DOI, an arXiv ID or an 
 paperbridge papers search "sparse attention" --json
 paperbridge papers search "sparse attention" --cache only   # titles, and this exact phrase inside papers
 paperbridge papers search "sparse attention" --sources arxiv,openalex --limit 20
-paperbridge papers search "sparse attention" --detail full
+paperbridge papers search "sparse attention" --detail full   # adds abstracts and links
 paperbridge library search "diffusion models" --tag thesis
 paperbridge library collections --top-only
 ```
 
-`--limit` is the page size. Continue with `--offset` set to `next_offset`.
+Each hit has authors, year and venue if they are known. `--detail full` works for stored papers
+too; many older records have no abstract. `--limit` is the page size. Continue with `--offset` set to `next_offset`.
 `--per-source` widens the candidates per source; start again at offset 0 after a change.
 `diagnostics` lists the sources that were skipped or failed.
 

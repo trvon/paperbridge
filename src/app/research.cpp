@@ -385,7 +385,33 @@ Outcome<Catalog> loadCatalog(const fs::path& root, std::size_t* damaged) {
     return last.rows;
 }
 
-Outcome<std::vector<CachedPaper>> cachedPapers(const fs::path& root, std::stop_token stop) {
+namespace {
+// Stored abstracts can hold markup and the line breaks of their source.
+std::string plainAbstract(std::string_view text) {
+    std::string result;
+    bool gap = false;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const auto next = i + 1 < text.size() ? text[i + 1] : ' ';
+        const bool tag = text[i] == '<' && (next == '/' || (next >= 'a' && next <= 'z') ||
+                                            (next >= 'A' && next <= 'Z'));
+        if (const auto end = text.find('>', i); tag && end != text.npos) {
+            i = end;
+            gap = true;
+        } else if (static_cast<unsigned char>(text[i]) <= ' ')
+            gap = true;
+        else {
+            if (gap && !result.empty())
+                result += ' ';
+            gap = false;
+            result += text[i];
+        }
+    }
+    return result;
+}
+} // namespace
+
+Outcome<std::vector<CachedPaper>> cachedPapers(const fs::path& root, std::stop_token stop,
+                                               bool abstracts) {
     std::vector<CachedPaper> papers;
     if (!fs::exists(root / "corpus.json")) {
         return papers;
@@ -415,8 +441,12 @@ Outcome<std::vector<CachedPaper>> cachedPapers(const fs::path& root, std::stop_t
             for (const auto& author : *names)
                 if (author.is_string() && !author.get_ref<const std::string&>().empty())
                     row.authors.push_back(author.get<std::string>());
-        for (auto [field, target] :
-             {std::pair{"year", &row.year}, {"venue", &row.venue}, {"source_url", &row.url}}) {
+        for (auto [field, target] : {std::pair{"year", &row.year},
+                                     {"venue", &row.venue},
+                                     {"source_url", &row.url},
+                                     {"abstract_note", &row.abstractText}}) {
+            if (target == &row.abstractText && !abstracts)
+                continue;
             const auto value = metadata.find(field);
             if (value == metadata.end())
                 continue;
@@ -468,14 +498,18 @@ Json searchResponse(const SearchRequest& request, const SearchPage& page, Search
             row["authors"] = paper.authors;
         if (!paper.year.empty())
             row["year"] = paper.year;
+        if (!paper.venue.empty())
+            row["venue"] = paper.venue;
         if (detail.full) {
             row["cache"] = cacheSummary(paper);
             if (!paper.doi.empty())
                 row["doi"] = paper.doi;
-            if (!paper.venue.empty())
-                row["venue"] = paper.venue;
             if (web(paper.url))
                 row["url"] = paper.url;
+            if (auto text = plainAbstract(paper.abstractText); !text.empty()) {
+                cutAbstract(text, detail);
+                row["abstract"] = std::move(text);
+            }
         }
         hits.push_back(std::move(row));
     }
@@ -569,6 +603,8 @@ void finishPage(Json& page, SearchDetail detail) {
             for (auto& name : names)
                 authors |= shorten(name, 80);
         }
+        if (hit.contains("venue"))
+            shorten(hit.at("venue"), 120);
         if (title || authors)
             hit["truncation"] = {{"title", title}, {"authors", authors}};
     }
@@ -578,7 +614,7 @@ Outcome<Json> localSearch(const LocalPolicy& policy, const SearchRequest& reques
                           SearchDetail detail) try {
     if (request.expired())
         return std::unexpected(kTimeout);
-    auto papers = cachedPapers(policy.corpus, request.stop);
+    auto papers = cachedPapers(policy.corpus, request.stop, detail.full);
     if (request.expired())
         return std::unexpected(kTimeout);
     if (!papers)
