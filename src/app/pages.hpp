@@ -37,6 +37,9 @@ struct Plan {
 [[nodiscard]] bool databaseMenu(const Page& page, const std::vector<std::string>& gateways);
 [[nodiscard]] bool journalLevel(const Page& page);
 [[nodiscard]] bool previewOnly(const Page& page);
+[[nodiscard]] bool underGateway(const std::string& host, const std::vector<std::string>& gateways);
+// EZproxy's answer for a host that the library did not configure, at its login address.
+[[nodiscard]] bool refusedByGateway(const Page& page, const std::vector<std::string>& gateways);
 [[nodiscard]] std::vector<std::string> menuLinks(const Page& page);
 // Empty for a complete PDF, else what is wrong with it.
 [[nodiscard]] std::string pdfProblem(std::string_view bytes);

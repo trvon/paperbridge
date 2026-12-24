@@ -122,10 +122,6 @@ bool hasPassword(const Page& page) {
     });
 }
 
-bool underGateway(const std::string& host, const std::vector<std::string>& gateways) {
-    return std::ranges::any_of(gateways, [&](const auto& g) { return sameOrUnder(host, g); });
-}
-
 // The publisher's own host. EZproxy serves dl.acm.org as dl.acm.org.PROXY or dl-acm-org.PROXY,
 // and doubles a hyphen that was already in the name.
 std::string publisherHost(const std::string& host, const std::vector<std::string>& gateways) {
@@ -187,6 +183,10 @@ std::string resolve(const std::string& base, const std::string& link) {
         return {};
     const auto scheme = part(url.get(), CURLUPART_SCHEME);
     return scheme == "https" || scheme == "http" ? part(url.get(), CURLUPART_URL) : std::string{};
+}
+
+bool underGateway(const std::string& host, const std::vector<std::string>& gateways) {
+    return std::ranges::any_of(gateways, [&](const auto& g) { return sameOrUnder(host, g); });
 }
 
 std::vector<std::string> gatewayHosts(const std::string& gateway) {
@@ -291,6 +291,16 @@ bool asksForSignIn(const Page& page, const std::vector<std::string>& gateways) {
     return (underGateway(url.host, gateways) &&
             (query.contains("&url=") || query.contains("&qurl="))) ||
            hasPassword(page);
+}
+
+bool refusedByGateway(const Page& page, const std::vector<std::string>& gateways) {
+    if (!underGateway(parse(page.url).host, gateways) || hasPassword(page))
+        return false;
+    // Libraries replace the text of this page but often keep its title.
+    const auto text = lower(page.html);
+    return lower(page.title).contains("bad hostname") ||
+           text.contains("must first authorize the hostname") ||
+           text.contains("is not configured to be used through the library");
 }
 
 bool databaseMenu(const Page& page, const std::vector<std::string>& gateways) {

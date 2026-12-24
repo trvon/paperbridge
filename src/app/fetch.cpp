@@ -197,6 +197,40 @@ public:
         return result;
     }
 
+    // Loads a link that the open page may not read. Navigating to a file would save it in the
+    // user's downloads, so blocked stays set only if the link answers with a page.
+    Download load(const std::string& url) {
+        Download result;
+        const auto limit = std::min(budget_.deadline, Clock::now() + 2 * pageLimit);
+        const auto reply =
+            attempt("Network.loadNetworkResource",
+                    {{"frameId", frame_},
+                     {"url", url},
+                     {"options", {{"disableCache", false}, {"includeCredentials", true}}}},
+                    limit);
+        const auto resource = reply ? reply->value("resource", Json::object()) : Json::object();
+        const int status = static_cast<int>(resource.value("httpStatusCode", 0.0));
+        for (const auto& [name, value] : resource.value("headers", Json::object()).items())
+            if (name.size() == 12 && (name[0] == 'c' || name[0] == 'C') && name.ends_with("ype") &&
+                value.is_string())
+                result.blocked = value.get_ref<const std::string&>().contains("html");
+        const auto stream = resource.value("stream", "");
+        if (stream.empty()) {
+            result.problem = "the browser could not load the PDF link (" +
+                             (status ? "HTTP " + std::to_string(status)
+                                     : resource.value("netErrorName", "no answer")) +
+                             ")";
+            return result;
+        }
+        const bool whole = drain(stream, maxPdf, limit, result.bytes);
+        (void)attempt("IO.close", {{"handle", stream}}, limit);
+        result.problem =
+            !whole ? "the browser stopped sending the PDF" : pages::pdfProblem(result.bytes);
+        if (!result.problem.empty())
+            result.bytes.clear();
+        return result;
+    }
+
 private:
     // Runs after cancellation and timeouts too, so it has its own short limit.
     void finish() noexcept {
@@ -244,6 +278,22 @@ private:
         return reply && reply->contains("result") ? reply->at("result").value("value", Json())
                                                   : Json();
     }
+    bool drain(const std::string& stream, std::uint64_t most, Clock::time_point limit,
+               std::string& bytes) {
+        for (bool end = false; !end;) {
+            auto chunk = attempt("IO.read", {{"handle", stream}, {"size", 512 * 1024}}, limit);
+            if (!chunk)
+                return false;
+            const auto data = chunk->value("data", "");
+            end = chunk->value("eof", false);
+            if (chunk->value("base64Encoded", false) ? !decode(data, bytes)
+                                                     : (bytes += data, false))
+                return false;
+            if (bytes.size() > most || (data.empty() && !end))
+                return false;
+        }
+        return true;
+    }
     void read(const std::string& blob, std::uint64_t size, Clock::time_point limit,
               Download& result) {
         result.problem = "the browser stopped sending the PDF";
@@ -251,18 +301,8 @@ private:
         if (!handle)
             return;
         const auto stream = "blob:" + handle->value("uuid", "");
-        for (bool end = false; !end;) {
-            auto chunk = attempt("IO.read", {{"handle", stream}, {"size", 512 * 1024}}, limit);
-            if (!chunk)
-                return;
-            const auto data = chunk->value("data", "");
-            end = chunk->value("eof", false);
-            if (chunk->value("base64Encoded", false) ? !decode(data, result.bytes)
-                                                     : (result.bytes += data, false))
-                return;
-            if (result.bytes.size() > size || (data.empty() && !end))
-                return;
-        }
+        if (!drain(stream, size, limit, result.bytes))
+            return;
         (void)attempt("IO.close", {{"handle", stream}}, limit);
         if (result.bytes.size() == size)
             result.problem.clear();
@@ -280,12 +320,14 @@ struct Visit {
     std::string note, landing, pdfUrl, bytes;
     const char* provider = nullptr;
     const char* rule = nullptr;
+    bool refused = false; // The library proxy does not cover the publisher.
     bool content = false; // An article page was reached, with or without a PDF.
     std::vector<std::string> links;
 };
 
 struct Paper {
     std::string doi, resolver;
+    std::string site; // The publisher's host, or empty.
     std::vector<std::string> gateways;
 };
 
@@ -300,7 +342,11 @@ Visit visit(Tab& tab, const Paper& paper, const std::string& url) {
     const auto where = pages::parse(page.url);
     // Judge a page that is not the article. True when there is nothing more to try on it.
     auto elsewhere = [&](const Page& at) {
-        if (pages::asksForSignIn(at, paper.gateways)) {
+        if (pages::refusedByGateway(at, paper.gateways)) {
+            result.end = End::Menu;
+            result.refused = true;
+            result.note = "the library proxy does not cover this site";
+        } else if (pages::asksForSignIn(at, paper.gateways)) {
             result.end = End::SignIn;
             result.note = pages::parse(at.url).host + " asks for sign-in";
         } else if (pages::databaseMenu(at, paper.gateways)) {
@@ -337,7 +383,11 @@ Visit visit(Tab& tab, const Paper& paper, const std::string& url) {
         Download got;
         if (!link.open)
             got = tab.fetch(link.url);
-        if (link.open || got.blocked) {
+        // A link on the page's own host that must be opened runs scripts first.
+        if (got.blocked || (link.open && pages::parse(link.url).origin() != where.origin()))
+            got = tab.load(link.url);
+        const bool leave = got.blocked || (link.open && got.bytes.empty() && got.problem.empty());
+        if (leave) {
             // Follow the link in the tab, then read the PDF from where it leads.
             auto [target, failed] = tab.open(link.url);
             if (failed.empty() && elsewhere(target))
@@ -357,7 +407,7 @@ Visit visit(Tab& tab, const Paper& paper, const std::string& url) {
             return result;
         }
         result.note += (result.note.empty() ? "" : "; ") + (link.rule + (": " + got.problem));
-        if (link.open || got.blocked)
+        if (leave)
             break; // The tab has left the article page.
     }
     if (pages::previewOnly(page)) {
@@ -412,17 +462,25 @@ void describe(Json& result, const Route& route, const Visit& visit) {
 }
 
 // Follows the routes in order until one gives a PDF or a final answer. Returns the PDF.
-std::string follow(Tab& tab, const Paper& paper, std::deque<Route> routes, Json& result) {
+std::string follow(Tab& tab, const Paper& paper, std::deque<Route> routes, FetchRun& run,
+                   Json& result) {
     std::string notes;
     std::set<std::string> seen;
     std::optional<std::pair<Route, Visit>> best, menu;
-    bool reached = false;
+    bool reached = false, refused = false;
     while (!routes.empty()) {
         auto route = std::move(routes.front());
         routes.pop_front();
         if (!seen.insert(route.url).second)
             continue;
+        // Each question about a site that the proxy does not cover can send its staff a notice.
+        if (refused && pages::underGateway(pages::parse(route.url).host, paper.gateways))
+            continue;
         auto found = visit(tab, paper, route.url);
+        if (found.refused) {
+            refused = true;
+            run.refusedHosts.insert(paper.site);
+        }
         if (found.end == End::Pdf) {
             describe(result, route, found);
             result["status"] = "ok";
@@ -639,13 +697,15 @@ Outcome<Json> fetchPaper(const LocalPolicy& policy, const Json& args, ProviderBu
         auto host = pages::parse(start).host;
         if (host == "doi.org")
             host = publisher.empty() ? "" : site;
-        if (run->closedHosts.contains(host)) {
+        if (!run->refusedHosts.contains(site) && run->closedHosts.contains(host)) {
             result["status"] = "auth_required";
             result["reason"] = host + " already asked for a sign-in in this run";
             result["next"] = "Sign in in the browser, then fetch this DOI again.";
             return result;
         }
-        const Paper paper{doi, institution->resolver, pages::gatewayHosts(institution->gateway)};
+        const Paper paper{doi, institution->resolver, publisher.empty() ? "" : site,
+                          pages::gatewayHosts(institution->gateway)};
+        const bool uncovered = !paper.site.empty() && run->refusedHosts.contains(paper.site);
         std::string bytes;
         {
             std::optional<DevTools> tools(std::in_place);
@@ -674,8 +734,11 @@ Outcome<Json> fetchPaper(const LocalPolicy& policy, const Json& args, ProviderBu
             run->opened = true;
             Tab tab(*tools, budget);
             auto routes = fallbacks(*institution, doi, publisher);
-            routes.push_front({"direct", "direct route", start});
-            bytes = follow(tab, paper, std::move(routes), result);
+            if (uncovered) // The library cannot help, so go to the publisher.
+                routes = {{"publisher", "publisher page", publisher}};
+            else
+                routes.push_front({"direct", "direct route", start});
+            bytes = follow(tab, paper, std::move(routes), *run, result);
             // Nobody sees this window, and Chrome would open the page again at each start.
             if (run->launched && run->launch->headless)
                 tab.leaveOpen(false);

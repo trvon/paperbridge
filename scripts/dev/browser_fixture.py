@@ -33,12 +33,17 @@ class Web:
 
     def __init__(self):
         self.pages, self.works, self.requests, self.delay = {}, {}, [], {}
+        self.attachments = set()  # URLs that a browser saves instead of showing.
 
     def html(self, url, body):
         self.pages[url] = (200, "text/html; charset=utf-8", body.encode())
 
     def pdf(self, url, data):
         self.pages[url] = (200, "application/pdf", data)
+
+    def attachment(self, url, data):
+        self.pdf(url, data)
+        self.attachments.add(url)
 
     def redirect(self, url, target):
         self.pages[url] = target
@@ -69,7 +74,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         web = self.server.web
-        path = self.path
+        path, attachment = self.path, False
         if path.startswith("/crossref/works/"):
             work = web.works.get(unquote(path.removeprefix("/crossref/works/")).lower())
             found = (
@@ -79,7 +84,8 @@ class Handler(BaseHTTPRequestHandler):
             )
         else:
             host = self.headers["Host"].removesuffix(":443").removesuffix(":80")
-            found = web.get(f"{self.server.scheme}://{host}{path}")
+            url = f"{self.server.scheme}://{host}{path}"
+            found, attachment = web.get(url), url in web.attachments
         if isinstance(found, str):
             self.send_response(302)
             self.send_header("Location", found)
@@ -90,6 +96,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
+        if attachment:
+            self.send_header("Content-Disposition", "attachment; filename=paper.pdf")
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -134,7 +142,7 @@ class FakeChrome:
         self.process = {"type": "browser", "id": os.getpid()}
         self.cookies, self.closing = [], lambda: None
         self.fragment = False
-        self.scripts, self.lie = [], None
+        self.scripts, self.lie, self.downloads = [], None, []
         self.refuse = self.slow = None  # Fail this command, or answer it after 3 s.
 
     def open_pages(self):
@@ -181,6 +189,9 @@ class FakeChrome:
             url, (_, kind, body), insecure = self.web.load(params["url"])
             if insecure:
                 return {"frameId": "F", "errorText": "net::ERR_BLOCKED_BY_CLIENT"}
+            if url in self.web.attachments:
+                self.downloads.append(url)
+                return {"frameId": "F", "errorText": "net::ERR_ABORTED"}
             page = "html" in kind
             tab.update(
                 url=url,
@@ -189,6 +200,18 @@ class FakeChrome:
                 html=body.decode() if page else "",
             )
             return {"frameId": "F"}
+        if method == "Network.loadNetworkResource":
+            assert params["frameId"] == "F" and params["options"]["includeCredentials"]
+            _, (status, kind, self.blob), _ = self.web.load(params["url"])
+            self.at = 0
+            return {
+                "resource": {
+                    "success": status == 200,
+                    "httpStatusCode": status,
+                    "headers": {"Content-Type": kind},
+                }
+                | ({"stream": "blob:U"} if status == 200 else {})
+            }
         if method == "Page.createIsolatedWorld":
             return {"executionContextId": 7}
         if method == "Runtime.evaluate":
@@ -351,6 +374,10 @@ class RealChrome:
         with urllib.request.urlopen(self.url + "/json/list", timeout=10) as reply:
             return [page for page in json.load(reply) if page["type"] == "page"]
 
+    @property
+    def downloads(self):
+        return [file.name for file in self.saved.iterdir()]
+
     def open_pages(self):
         return [page["url"] for page in self.pages() if page["id"] not in self.first]
 
@@ -379,6 +406,11 @@ def real_chrome(web, binary):
         both = home / "both.pem"
         both.write_bytes((home / "key").read_bytes() + (home / "cert").read_bytes())
         with listen(web, both) as secure, listen(web) as plain:
+            saved = home / "downloads"
+            saved.mkdir()
+            (home / "profile/Default").mkdir(parents=True)
+            settings = {"download": {"default_directory": str(saved)}}
+            (home / "profile/Default/Preferences").write_text(json.dumps(settings))
             rules = f"MAP *:443 127.0.0.1:{secure},MAP *:80 127.0.0.1:{plain}"
             words = [
                 *LOCAL_ONLY,
@@ -424,6 +456,7 @@ def real_chrome(web, binary):
                     )
                 chrome = RealChrome(int(ready.read_text().split()[0]))
                 chrome.words = words  # Starts another one like it.
+                chrome.saved = saved
                 yield chrome
             finally:
                 # The profile is disposable, and a clean exit takes seconds.

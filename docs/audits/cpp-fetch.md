@@ -78,8 +78,10 @@ to this machine. Every test names its own endpoint, never port 9222.
 - 18 of them also run in a real browser with a temporary profile, loopback only
   and every public host mapped to the fixture. With the final code,
   `chrome-headless-shell` 149 passes 17 on the sanitizer build. It
-  downloads a PDF instead of opening it, so a link on another host fails.
-  Chrome does the same when it is set to download PDFs, and the reason says so.
+  downloads a PDF instead of opening it, and so does Chrome for a site such as
+  MDPI. `Network.loadNetworkResource` now reads such a link without opening it. The tab
+  opens the link only if it answers with a web page, so no copy is left in the
+  downloads folder.
 - Headless Chrome for Testing 149 passed all 18 once, on an earlier Debug build.
   Later it loaded no pages at all, with or without the C++ client, and an older
   version did not start. This is unexplained, so the full Chrome result is not
@@ -112,3 +114,10 @@ browser; Linux; two servers using one browser.
 
 Since the [CLI cleanup](cpp-cli.md) a fetched paper is also added to the search
 index, so `paperbridge-fts.sqlite3` can appear after a fetch.
+
+## A site that the proxy does not cover, 2026-12-23
+
+EZproxy answers with "Bad Hostname" at its login address. This was taken for a
+sign-in: the free copy at the publisher was not tried, and the rest of a list was
+given up. It is now `gateway_menu`, and the publisher's page is tried next. The page
+can also send the library staff a notice, so a list asks once per publisher.

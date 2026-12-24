@@ -19,6 +19,7 @@ struct FetchRun {
     bool unreachable = false;             // No browser answered.
     bool signIn = false;                  // A page asked for a sign-in.
     std::set<std::string> closedHosts;    // Route hosts that asked for a sign-in.
+    std::set<std::string> refusedHosts;   // Publishers that the library proxy does not cover.
 };
 // Fetches one paper through the browser that the user signed in to, and imports it. Opens one tab
 // at a time and closes it, except on a sign-in page. Never types, and never reads cookies.

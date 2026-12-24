@@ -1,4 +1,4 @@
-project('zpdf', 'c', version: '27a51f6', license: 'CC0-1.0')
+project('zpdf', 'c', version: 'e948e60', license: 'CC0-1.0')
 
 zig = find_program('zig')
 # zig has no --version option, so find_program cannot check it.

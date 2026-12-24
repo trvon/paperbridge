@@ -177,7 +177,7 @@ forgets the sign-in.
 - Never enter, ask for or pass on credentials.
 - `auth_required`: ask the user to sign in in the tab that was left open, then run it once more.
 - `not_entitled` or `no_pdf`: the library has no access. Report it and stop.
-- `gateway_menu`: the proxy did not recognize the address. Signing in again does not help.
+- `gateway_menu`: the proxy did not recognize the address or does not cover the site. Signing in again does not help.
 - Run one fetch at a time. Use `--doi-file` for several papers.
 
 ## Zotero

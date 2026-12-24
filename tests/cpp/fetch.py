@@ -572,6 +572,49 @@ class Scenarios:
         )
         self.closed()
 
+    def test_a_pdf_that_the_browser_would_save(self):
+        doi, landing = "10.3390/app13031974", "https://www.mdpi.com/2076-3417/13/3/1974"
+        link = "https://files.example.org/applsci-13-01974.pdf"
+        self.web.works[doi] = work(doi, landing)
+        self.web.redirect("https://doi.org/" + doi, landing)
+        self.web.html(landing, f'<meta name="citation_pdf_url" content="{link}">')
+        self.web.attachment(link, PDF)
+        self.expect(self.fetch(doi), status="ok", route="direct", pdf_url=link)
+        self.assertEqual(self.chrome.downloads, [])
+        # A link that fails is reported, not opened.
+        self.web.attachment(link, PDF[:-3000])
+        result = self.fetch(doi, force=True)
+        self.expect(result, status="no_pdf")
+        self.assertIn("incomplete", result["reason"])
+        self.assertEqual(self.chrome.downloads, [])
+        self.closed()
+
+    def test_a_site_that_the_proxy_does_not_cover(self):
+        """The proxy says so at its login address, and each question can notify the library."""
+        self.institution(resolver=False)
+        refusal = "<title>Resource Access Error - Bad Hostname</title>"
+        refusal += "www.mdpi.com is not configured to be used through the library."
+        dois = ["10.3390/one", "10.3390/two", "10.5555/covered"]
+        for doi in dois[:2]:
+            publisher = "https://www.mdpi.com/" + doi[8:]
+            self.web.works[doi] = work(doi, publisher)
+            self.web.html(GATEWAY + publisher, refusal)
+            self.web.html(GATEWAY + "https://doi.org/" + doi, refusal)
+            self.web.html(publisher, page("mdpi_landing"))
+            self.web.html(publisher, '<meta name="citation_pdf_url" content="/x.pdf">')
+        self.web.pdf("https://www.mdpi.com/x.pdf", PDF)
+        self.article(dois[2])
+        self.web.redirect(
+            GATEWAY + "https://doi.org/" + dois[2], "https://doi.org/" + dois[2]
+        )
+        (self.home / "dois").write_text("\n".join(dois))
+        rows, _ = self.command("--doi-file", "dois", "--delay-secs", "1")
+        self.assertEqual([row["status"] for row in rows], ["ok"] * 3)
+        self.assertEqual([row["route"] for row in rows[:2]], ["publisher"] * 2)
+        asked = [url for url in self.web.requests if url.startswith(GATEWAY)]
+        self.assertEqual(len([url for url in asked if "covered" not in url]), 1, asked)
+        self.closed()
+
     def test_open_routes_never_change_the_outcome(self):
         publisher = "https://www.mdpi.com/2076-3417/11/17/7868"
         doi = self.journal(publisher)
