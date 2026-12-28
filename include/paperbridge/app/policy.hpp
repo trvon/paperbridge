@@ -22,7 +22,10 @@ struct LibraryPolicy {
     std::string key;
     bool cloud;
 };
-[[nodiscard]] std::expected<LibraryPolicy, const char*> resolveLibraryPolicy();
+// Mode hybrid reads from Zotero on this computer and changes the cloud library.
+enum class LibraryUse { Read, Change };
+[[nodiscard]] std::expected<LibraryPolicy, const char*>
+resolveLibraryPolicy(LibraryUse use = LibraryUse::Read);
 
 struct InstitutionPolicy {
     std::string mode;

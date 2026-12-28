@@ -1,3 +1,4 @@
+#include <nlohmann/json.hpp>
 #include <cstdlib>
 #include <paperbridge/app/identity.hpp>
 #include <paperbridge/app/pdf.hpp>

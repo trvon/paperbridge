@@ -1,8 +1,11 @@
 #pragma once
 #include <optional>
 #include <stop_token>
-#include <CLI/CLI.hpp>
 #include <paperbridge/app/fetch.hpp>
+
+namespace CLI {
+class App;
+}
 
 namespace paperbridge {
 // papers fetch, for one paper or a list.

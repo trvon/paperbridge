@@ -1,5 +1,5 @@
 #pragma once
-#include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
 #include <memory>
 #include <paperbridge/app/grimmory.hpp>
 #include <paperbridge/app/providers.hpp>
@@ -12,6 +12,8 @@ using Catalog = std::shared_ptr<const nlohmann::json>;
                                            std::size_t* damaged = nullptr);
 [[nodiscard]] Outcome<std::vector<CachedPaper>>
 cachedPapers(const std::filesystem::path& root, std::stop_token stop = {}, bool abstracts = false);
+// Papers that are being written, in the user's YAMS store or in an exported file.
+[[nodiscard]] bool workspaceReady();
 [[nodiscard]] Outcome<nlohmann::json> workspaceSearch(const SearchRequest& request);
 [[nodiscard]] Outcome<nlohmann::json> openWorkspace(const OpenRequest& request);
 [[nodiscard]] Outcome<nlohmann::json> withTextPage(nlohmann::json result, std::string_view text,

@@ -1,0 +1,147 @@
+name: Build
+
+# Builds, tests and packages the program for every platform. CI and Release both use it, and it
+# runs the same scripts as a developer does.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: 0.15.2
+  LLVM_MINGW_VERSION: "20261215"
+  LLVM_MINGW_SHA256: b4351e7d29b9b0a706802a29e9006b0c617e06608d8d781d521d463c783bf46c
+
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, arch: arm64, target: aarch64-apple-darwin, package: darwin-arm64 }
+          - { os: macos-15-intel, arch: x86_64, target: x86_64-apple-darwin, package: darwin-x64 }
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - run: pip install 'conan==2.*' 'meson==1.*' && conan profile detect
+      - name: Build and test
+        run: scripts/dev/macos/build.sh ${{ matrix.arch }}
+      - name: Package
+        run: scripts/package.sh ${{ matrix.target }} target/cpp-macos-${{ matrix.arch }}/paperbridge-cpp "$(cat version.txt)"
+      - name: Install with npm
+        run: scripts/dev/npm_test.sh ${{ matrix.package }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-${{ matrix.target }}
+          path: target/dist/paperbridge-v*
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-${{ matrix.package }}
+          path: npm/${{ matrix.package }}/
+          if-no-files-found: error
+          retention-days: 7
+
+  linux:
+    name: x86_64-unknown-linux-gnu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build and test in Ubuntu 22.04
+        run: scripts/dev/linux/test.sh linux/amd64
+      - name: Package
+        run: scripts/package.sh x86_64-unknown-linux-gnu target/cpp-linux-amd64/paperbridge-cpp "$(cat version.txt)"
+      - name: Install with npm
+        run: scripts/dev/npm_test.sh linux-x64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-x86_64-unknown-linux-gnu
+          path: target/dist/paperbridge-v*
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-linux-x64
+          path: npm/linux-x64/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Built on macOS with llvm-mingw, as developers do, then tested on Windows.
+  windows-build:
+    name: x86_64-pc-windows-msvc
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - run: pip install 'conan==2.*' 'meson==1.*' && conan profile detect
+      - name: Get llvm-mingw
+        run: |
+          name="llvm-mingw-$LLVM_MINGW_VERSION-ucrt-macos-universal"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/llvm-mingw.tar.xz" \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION/$name.tar.xz"
+          echo "$LLVM_MINGW_SHA256  $RUNNER_TEMP/llvm-mingw.tar.xz" | shasum -a 256 -c -
+          tar xJf "$RUNNER_TEMP/llvm-mingw.tar.xz" -C "$RUNNER_TEMP"
+          echo "LLVM_MINGW=$RUNNER_TEMP/$name" >> "$GITHUB_ENV"
+      - name: Build
+        run: scripts/dev/windows/build.sh
+      - name: Package
+        run: scripts/package.sh x86_64-pc-windows-msvc target/cpp-windows/paperbridge-cpp.exe "$(cat version.txt)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-tests
+          path: target/cpp-windows/*.exe
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-x86_64-pc-windows-msvc
+          path: target/dist/paperbridge-v*
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-win32-x64
+          path: npm/win32-x64/
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-test:
+    name: Windows tests
+    needs: windows-build
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-tests
+          path: target/cpp-windows
+      - name: Test
+        shell: bash
+        run: scripts/dev/windows/run.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: windows-logs
+          path: target/windows-logs/
+          retention-days: 7

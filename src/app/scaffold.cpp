@@ -1,4 +1,6 @@
+#include <nlohmann/json.hpp>
 #include <algorithm>
+#include <ranges>
 #include <paperbridge/app/research.hpp>
 
 namespace paperbridge {
@@ -46,8 +48,9 @@ Outcome<nlohmann::json> skillScaffold(const nlohmann::json& tree, std::stop_toke
                      "\n---\n\n# " + title + "\n\n";
     const auto kind = tree.at("source").at("kind").get<std::string>();
     md += "<!-- source: " + kind +
-          (kind == "paperseed_fulltext" ? " — cached text with heuristic sectioning"
-                                        : " — verify against the original paper") +
+          (kind == "grobid"               ? " — parsed sections and references"
+           : kind == "paperseed_fulltext" ? " — cached text with heuristic sectioning"
+                                          : " — verify against the original paper") +
           " -->\n";
     auto append = [&](std::string_view heading,
                       std::initializer_list<std::string_view> kinds) -> bool {
@@ -66,11 +69,26 @@ Outcome<nlohmann::json> skillScaffold(const nlohmann::json& tree, std::stop_toke
         }
         return true;
     };
+    const auto& sections = tree.at("sections");
+    const auto abstract = meta.value("abstract", "");
+    if (!abstract.empty() && !std::ranges::any_of(sections, [](const Json& section) {
+            return section.at("kind") == "abstract";
+        }))
+        md += "\n## When to use\n\n" + line(abstract) + "\n";
     if (!append("When to use", {"abstract"}) ||
         !append("Method", {"method", "design", "implementation"}) ||
         !append("Evaluation", {"evaluation", "results"}) ||
         !append("Limitations", {"limitations"}) || !append("Key references", {"references"}))
         return std::unexpected(kCancelled);
+    if (const auto works = tree.value("references", Json::array()); !works.empty()) {
+        md += "\n## Key references\n\n";
+        for (const auto& work : works | std::views::take(20)) {
+            const auto year = work.value("year", ""), doi = work.value("doi", "");
+            md += "- " + line(work.value("title", work.value("raw", ""))) +
+                  (year.empty() ? "" : " (" + year + ")") +
+                  (doi.empty() ? "" : " doi:" + line(doi)) + "\n";
+        }
+    }
     return Json{{"name", name}, {"description", description}, {"markdown", std::move(md)}};
 }
 } // namespace paperbridge

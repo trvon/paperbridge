@@ -1,19 +1,15 @@
+#include <nlohmann/json.hpp>
 #include <algorithm>
-#include <cerrno>
-#include <cstdio>
 #include <cstdlib>
-#include <fcntl.h>
 #include <optional>
 #include <thread>
-#include <unistd.h>
 #include <utility>
 #include <paperbridge/app/corpus.hpp>
 #include <paperbridge/app/discovery.hpp>
 #include <paperbridge/app/import.hpp>
 #include <paperbridge/app/open.hpp>
 #include <paperbridge/app/pdf.hpp>
-#include <sys/file.h>
-#include <sys/stat.h>
+#include <paperbridge/app/platform.hpp>
 
 namespace paperbridge {
 namespace {
@@ -21,6 +17,9 @@ namespace fs = std::filesystem;
 // Existing records keep their field order.
 using Json = nlohmann::ordered_json;
 using Clock = std::chrono::steady_clock;
+using platform::DirectoryLock;
+using platform::StagedFile;
+using platform::syncDirectory;
 
 constexpr std::size_t maxBytes = 64 * 1024 * 1024;
 constexpr Failure unwritable{"corpus_unwritable", "Could not save to the corpus. Check its "
@@ -37,17 +36,6 @@ constexpr Failure noExtractor{"pdf_extractor_unavailable",
 constexpr Failure noPdfText{"pdf_extraction_failed",
                             "No readable PDF text. An encrypted PDF needs pdftotext in "
                             "config.toml. Use --no-fulltext to store the file without text."};
-
-struct Descriptor {
-    int fd;
-    explicit Descriptor(int value) : fd(value) {}
-    Descriptor(const Descriptor&) = delete;
-    Descriptor& operator=(const Descriptor&) = delete;
-    ~Descriptor() {
-        if (fd >= 0)
-            close(fd);
-    }
-};
 
 struct FileType {
     std::string extension;
@@ -95,44 +83,14 @@ Outcome<Json> parseManifest(const std::string& raw) {
     return manifest;
 }
 
-bool syncDirectory(const fs::path& path) {
-    Descriptor dir(open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    return dir.fd >= 0 && fsync(dir.fd) == 0;
+// Where files are written before they get their name. Not a link to elsewhere.
+Outcome<fs::path> staging(const fs::path& root) {
+    auto dir = root / ".staging";
+    fs::create_directory(dir);
+    if (platform::isLink(dir))
+        return std::unexpected(unwritable);
+    return dir;
 }
-
-// A finished private file in the staging directory, removed unless it is
-// published.
-struct Staged {
-    std::string path;
-    bool ready = false;
-
-    Staged(const fs::path& root, std::string_view data, mode_t mode) {
-        const auto dir = root / ".staging";
-        fs::create_directory(dir);
-        if (fs::is_symlink(dir))
-            return;
-        auto name = (dir / "import-XXXXXX").string();
-        Descriptor file(mkstemp(name.data()));
-        if (file.fd < 0)
-            return;
-        path = std::move(name);
-        while (!data.empty()) {
-            const auto n = write(file.fd, data.data(), std::min<std::size_t>(data.size(), 1 << 20));
-            if (n < 0 && errno == EINTR)
-                continue;
-            if (n <= 0)
-                return;
-            data.remove_prefix(static_cast<std::size_t>(n));
-        }
-        ready = fchmod(file.fd, mode) == 0 && fsync(file.fd) == 0;
-    }
-    Staged(const Staged&) = delete;
-    Staged& operator=(const Staged&) = delete;
-    ~Staged() {
-        if (!path.empty())
-            unlink(path.c_str());
-    }
-};
 
 // Content-addressed files never change. Reuse a matching copy and refuse a
 // different one.
@@ -140,12 +98,12 @@ Outcome<void> storeBlob(const fs::path& root, const fs::path& file, const std::s
     const auto shard = file.parent_path(), kind = shard.parent_path();
     for (const auto& dir : {kind, shard}) {
         fs::create_directory(dir);
-        if (fs::is_symlink(dir))
+        if (platform::isLink(dir))
             return std::unexpected(kInvalidCorpus);
     }
     if (fs::symlink_status(file).type() == fs::file_type::not_found) {
-        Staged staged(root, data, 0600);
-        if (!staged.ready || (link(staged.path.c_str(), file.c_str()) != 0 && errno != EEXIST))
+        const auto dir = staging(root);
+        if (!dir || StagedFile(*dir, "import-", data).create(file) == StagedFile::Created::No)
             return std::unexpected(unwritable);
         if (!syncDirectory(shard) || !syncDirectory(kind) || !syncDirectory(root))
             return std::unexpected(unwritable);
@@ -158,21 +116,17 @@ Outcome<void> storeBlob(const fs::path& root, const fs::path& file, const std::s
 
 Outcome<void> publishManifest(const fs::path& root, const std::string& data) {
     const auto file = root / "corpus.json";
-    struct stat info{};
-    const mode_t mode = lstat(file.c_str(), &info) == 0 ? info.st_mode & 0777 : 0600;
-    Staged staged(root, data, mode);
-    if (!staged.ready || std::rename(staged.path.c_str(), file.c_str()) != 0)
-        return std::unexpected(unwritable);
-    staged.path.clear();
-    if (!syncDirectory(root))
+    const auto dir = staging(root);
+    if (!dir || !StagedFile(*dir, "import-", data, file).replace(file) || !syncDirectory(root))
         return std::unexpected(unwritable);
     return {};
 }
 
 // Excludes other C++ imports. The Rust release takes no lock.
-Outcome<void> lockCorpus(int fd, const std::stop_token& stop, Clock::time_point deadline) {
-    while (flock(fd, LOCK_EX | LOCK_NB) != 0) {
-        if (errno != EWOULDBLOCK && errno != EINTR)
+Outcome<void> lockCorpus(DirectoryLock& lock, const std::stop_token& stop,
+                         Clock::time_point deadline) {
+    for (auto state = lock.acquire(); state != DirectoryLock::State::Held; state = lock.acquire()) {
+        if (state == DirectoryLock::State::Failed)
             return std::unexpected(unwritable);
         if (stop.stop_requested())
             return std::unexpected(kCancelled);
@@ -226,7 +180,7 @@ std::vector<fs::path> ownFiles(const fs::path& root, const Json& row) {
 // Where the share manifest of a paper is, unless seeds is a link.
 std::optional<fs::path> sharePath(const fs::path& root, const std::string& id) {
     if (id.size() != 12 || id.find_first_not_of("0123456789abcdef") != id.npos ||
-        fs::is_symlink(root / "seeds"))
+        platform::isLink(root / "seeds"))
         return std::nullopt;
     return root / "seeds" / (id + ".json");
 }
@@ -266,7 +220,7 @@ void removeFiles(const std::vector<fs::path>& files) {
     std::error_code ignored;
     for (const auto& file : files) {
         const auto shard = file.parent_path(), kind = shard.parent_path();
-        if (fs::is_symlink(kind, ignored) || fs::is_symlink(shard, ignored) ||
+        if (platform::isLink(kind) || platform::isLink(shard) ||
             fs::symlink_status(file, ignored).type() != fs::file_type::regular)
             continue;
         fs::remove(file, ignored);
@@ -444,10 +398,8 @@ Outcome<Imported> importPaper(const fs::path& directory, const ImportRequest& re
         return std::unexpected(merged.error());
 
     fs::create_directories(root);
-    Descriptor lock(open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    if (lock.fd < 0)
-        return std::unexpected(unwritable);
-    if (auto locked = lockCorpus(lock.fd, request.stop, request.deadline); !locked)
+    DirectoryLock lock(root);
+    if (auto locked = lockCorpus(lock, request.stop, request.deadline); !locked)
         return std::unexpected(locked.error());
     if (auto stored = storeBlob(root, record.file, request.bytes); !stored)
         return std::unexpected(stored.error());
@@ -482,10 +434,8 @@ Outcome<Imported> importPaper(const fs::path& directory, const ImportRequest& re
 
 Outcome<Json> removePaper(const fs::path& directory, const std::string& id) try {
     const auto root = fs::absolute(directory).lexically_normal();
-    Descriptor lock(open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    if (lock.fd < 0)
-        return std::unexpected(unwritable);
-    if (auto locked = lockCorpus(lock.fd, {}, Clock::now() + std::chrono::seconds(60)); !locked)
+    DirectoryLock lock(root);
+    if (auto locked = lockCorpus(lock, {}, Clock::now() + std::chrono::seconds(60)); !locked)
         return std::unexpected(locked.error());
     auto raw = readManifest(root);
     if (!raw)
@@ -513,8 +463,38 @@ Outcome<Json> removePaper(const fs::path& directory, const std::string& id) try 
     return std::unexpected(unwritable);
 }
 
+Outcome<void> noteYamsHash(const fs::path& directory, const std::string& id,
+                           const std::string& hash, const std::stop_token& stop) try {
+    const auto root = fs::absolute(directory).lexically_normal();
+    DirectoryLock lock(root);
+    if (auto locked = lockCorpus(lock, stop, Clock::now() + std::chrono::seconds(30)); !locked)
+        return locked;
+    auto raw = readManifest(root);
+    if (!raw)
+        return std::unexpected(raw.error());
+    auto manifest = parseManifest(*raw);
+    if (!manifest)
+        return std::unexpected(manifest.error());
+    auto* row = findRecord(*manifest, id);
+    if (!row)
+        return std::unexpected(Failure{"not_found", "The corpus has no such paper."});
+    (*row)["yams_hash"] = hash;
+    return publishManifest(root, manifest->dump(2) + '\n');
+} catch (const Json::exception&) {
+    return std::unexpected(kInvalidCorpus);
+} catch (const fs::filesystem_error&) {
+    return std::unexpected(unwritable);
+}
+
 Outcome<Json> sharePaper(const fs::path& directory, const std::string& id, bool save) try {
     const auto root = fs::absolute(directory).lexically_normal();
+    std::optional<DirectoryLock> held;
+    if (save) {
+        held.emplace(root);
+        auto locked = lockCorpus(*held, {}, Clock::now() + std::chrono::seconds(60));
+        if (!locked)
+            return std::unexpected(locked.error());
+    }
     auto raw = readManifest(root);
     if (!raw)
         return std::unexpected(raw.error());
@@ -548,10 +528,9 @@ Outcome<Json> sharePaper(const fs::path& directory, const std::string& id, bool 
     if (save) {
         fs::create_directory(root / "seeds");
         const auto target = sharePath(root, id);
-        Staged staged(root, result.dump(2) + '\n', 0600);
-        if (!target || !staged.ready || std::rename(staged.path.c_str(), target->c_str()) != 0)
+        const auto dir = staging(root);
+        if (!target || !dir || !StagedFile(*dir, "import-", result.dump(2) + '\n').replace(*target))
             return std::unexpected(unwritable);
-        staged.path.clear();
     }
     return result;
 } catch (const Json::exception&) {

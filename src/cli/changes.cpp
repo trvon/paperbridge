@@ -1,5 +1,7 @@
+#include <nlohmann/json.hpp>
 #include "changes.hpp"
 #include "console.hpp"
+#include <CLI/CLI.hpp>
 #include <paperbridge/app/corpus.hpp>
 #include <paperbridge/app/writes.hpp>
 

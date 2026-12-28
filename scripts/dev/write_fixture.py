@@ -35,6 +35,7 @@ class WriteServer(ThreadingHTTPServer):
     store: dict
     version: int
     writes: list
+    calls: list  # Method, path and whether a key was sent.
     # Replies used instead of the store: (status, body, headers, save first).
     replies: list
     stall: bool
@@ -52,6 +53,9 @@ def writable_library():
             pass
 
         def send(self, status, body=None, headers=None):
+            api.calls.append(
+                (self.command, self.path, "Zotero-API-Key" in self.headers)
+            )
             data = b"" if body is None else json.dumps(body).encode()
             self.send_response(status)
             for name, value in (headers or {}).items():
@@ -64,7 +68,8 @@ def writable_library():
 
         def path_key(self):
             # /users/<id>/items/<key>
-            return "/".join(urlsplit(self.path).path.split("/")[3:])
+            path = urlsplit(self.path).path.removeprefix("/api")
+            return "/".join(path.split("/")[3:])
 
         def do_GET(self):
             key = self.path_key()
@@ -132,6 +137,7 @@ def writable_library():
         }
         api.version = 7
         api.writes = []
+        api.calls = []
         api.replies = []
         api.stall = False
         api.unreadable = False

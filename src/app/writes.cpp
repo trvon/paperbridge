@@ -1,3 +1,4 @@
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <paperbridge/app/identity.hpp>
 #include <paperbridge/app/policy.hpp>
@@ -14,8 +15,10 @@ bool blank(std::string_view text) {
 
 // Optional fields arrive as null or are absent.
 const std::string* text(const Json& value, const char* field) {
+    if (!value.is_object())
+        return nullptr;
     const auto it = value.find(field);
-    return it == value.end() || it->is_null() ? nullptr : &it->get_ref<const std::string&>();
+    return it == value.end() || !it->is_string() ? nullptr : &it->get_ref<const std::string&>();
 }
 
 bool given(const Json& value, const char* field) {
@@ -59,7 +62,8 @@ void checkFields(Issues& issues, const Json& item, bool update) {
     if (given(item, "creators"))
         for (const auto& creator : item.at("creators")) {
             const auto field = "creators[" + std::to_string(index++) + "]";
-            if (blank(*text(creator, "creator_type")))
+            const auto* creatorType = text(creator, "creator_type");
+            if (!creatorType || blank(*creatorType))
                 issues.error(field + ".creator_type", "creator_type cannot be empty");
             const bool named = std::ranges::any_of(
                 std::initializer_list<const char*>{"name", "first_name", "last_name"},
@@ -84,7 +88,8 @@ void checkFields(Issues& issues, const Json& item, bool update) {
     if (given(item, "tags"))
         for (const auto& tag : item.at("tags")) {
             const auto field = "tags[" + std::to_string(index++) + "]";
-            if (blank(*text(tag, "tag")))
+            const auto* tagText = text(tag, "tag");
+            if (!tagText || blank(*tagText))
                 issues.error(field, "tag text cannot be empty");
         }
     index = 0;
@@ -97,7 +102,8 @@ void checkFields(Issues& issues, const Json& item, bool update) {
 
 Issues checkNewItem(const Json& item) {
     Issues issues;
-    const auto& type = *text(item, "item_type");
+    const auto* typePtr = text(item, "item_type");
+    const std::string_view type = typePtr ? std::string_view(*typePtr) : std::string_view{};
     const auto* title = text(item, "title");
     if (blank(type))
         issues.error("item_type", "item_type cannot be empty");
@@ -129,12 +135,13 @@ Issues check(WriteTool tool, const Json& args) {
     const bool collection = collectionTool(tool);
     const bool remove = tool == WriteTool::DeleteItem || tool == WriteTool::DeleteCollection;
     if (tool != WriteTool::CreateCollection) {
-        if (const auto& key = *text(change, "key"); blank(key))
+        const auto* keyPtr = text(change, "key");
+        if (!keyPtr || blank(*keyPtr))
             issues.error("key", remove       ? "key cannot be empty"
                                 : collection ? "collection key cannot be empty"
                                              : "item key cannot be empty");
         else
-            issues.key("key", key);
+            issues.key("key", *keyPtr);
     }
     if (collection && !remove) {
         const auto* name = text(change, "name");

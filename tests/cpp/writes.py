@@ -60,7 +60,13 @@ class Writes(unittest.TestCase):
             ({"PAPERBRIDGE_ALLOW_WRITES": None}, "writes_disabled"),
             ({"PAPERBRIDGE_ALLOW_WRITES": "true"}, "writes_disabled"),
             ({"PAPERBRIDGE_ALLOW_ZOTERO": "0"}, "library_disabled"),
-            ({"PAPERBRIDGE_BACKEND_MODE": "hybrid"}, "writes_unsupported"),
+            (
+                {
+                    "PAPERBRIDGE_BACKEND_MODE": "hybrid",
+                    "PAPERBRIDGE_LOOPBACK_FIXTURE_KEY": None,
+                },
+                "library_disabled",
+            ),
             ({"PAPERBRIDGE_BACKEND_MODE": "local"}, None),
         ):
             with self.subTest(extra=extra), self.session(**extra) as (api, call):
@@ -78,6 +84,25 @@ class Writes(unittest.TestCase):
                 self.assertFalse(api.writes)
         with self.session() as (_, call):
             self.assertTrue(call("backend_info")["write_basic"])
+
+    def test_hybrid_reads_here_and_changes_the_cloud(self):
+        with self.session(PAPERBRIDGE_BACKEND_MODE="hybrid") as (api, call):
+            info = call("backend_info")
+            self.assertEqual((info["mode"], info["write_basic"]), ("hybrid", True))
+            item = call("get_item", key="ABCD2345")
+            here = {(path.startswith("/api/"), key) for _, path, key in api.calls}
+            self.assertEqual(here, {(True, False)})
+            api.calls.clear()
+            change = {"key": item["key"], "version": 7, "title": "New"}
+            self.assertEqual(call("update_item", item=change)["title"], "New")
+            self.assertEqual(len(api.writes), 1)
+            there = {(path.startswith("/api/"), key) for _, path, key in api.calls}
+            self.assertEqual(there, {(False, True)})
+            stale = call("update_item", item=change)
+            self.assertEqual(stale["error"], "version_conflict")
+            self.assertIn("Let Zotero sync", stale["reason"])
+            call("get_item", key="ABCD2345")
+            self.assertTrue(api.calls[-1][1].startswith("/api/"))
 
     def test_command_line(self):
         with fixture.writable_library() as api, tempfile.TemporaryDirectory() as d:

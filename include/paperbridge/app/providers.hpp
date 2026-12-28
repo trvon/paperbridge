@@ -1,5 +1,5 @@
 #pragma once
-#include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
 #include <chrono>
 #include <optional>
 #include <span>
@@ -27,7 +27,9 @@ enum class Provider {
     SemanticScholar,
     Core,
     Ads,
-    ScholarApi
+    ScholarApi,
+    Unpaywall, // The rest are not search sources.
+    Npm
 };
 [[nodiscard]] std::string canonicalIsbn(std::string_view input);
 [[nodiscard]] std::string arxivId(std::string_view input);
@@ -39,6 +41,14 @@ enum class Provider {
                                                    const std::string& post = {});
 [[nodiscard]] Outcome<nlohmann::json> resolveDoi(const std::string& input, ProviderBudget budget,
                                                  std::string* arxivHint = nullptr);
+// The best open-access PDF that Unpaywall knows. Empty without one, without unpaywall_email or on
+// any failure.
+[[nodiscard]] std::string openAccessPdf(const std::string& doi, ProviderBudget budget);
+struct OpenCopy {
+    std::string url, license;
+};
+// Asks Unpaywall, then OpenAlex. The URL is empty if neither knows an open PDF.
+[[nodiscard]] OpenCopy openAccessCopy(const std::string& doi, ProviderBudget budget);
 [[nodiscard]] Outcome<std::string> arxivPdf(const std::string& id, ProviderBudget budget);
 struct ProviderHit {
     std::string title, doi, year, url, pdf, venue, abstractText, arxiv, pmid, isbn, workType;
@@ -70,6 +80,8 @@ struct ProviderAdapter {
     const char* credential = nullptr;
 };
 [[nodiscard]] Outcome<void> checkProviderAccess(Provider source);
+// Also needs a usable key, if this provider takes one.
+[[nodiscard]] Outcome<void> checkProviderKey(Provider source);
 [[nodiscard]] std::span<const ProviderAdapter> providerAdapters();
 [[nodiscard]] const ProviderAdapter& adapter(Provider source);
 [[nodiscard]] std::optional<Provider> providerByName(std::string_view name);

@@ -1,3 +1,4 @@
+#include <nlohmann/json.hpp>
 #include "mcp.hpp"
 #include "console.hpp"
 #include "schemas.hpp"
@@ -5,8 +6,10 @@
 #include <paperbridge/app/access.hpp>
 #include <paperbridge/app/document.hpp>
 #include <paperbridge/app/fetch.hpp>
+#include <paperbridge/app/grobid.hpp>
 #include <paperbridge/app/identity.hpp>
 #include <paperbridge/app/library.hpp>
+#include <paperbridge/app/mirror.hpp>
 #include <paperbridge/app/providers.hpp>
 #include <paperbridge/app/readaloud.hpp>
 #include <paperbridge/app/research.hpp>
@@ -30,6 +33,7 @@ namespace {
 using Json = nlohmann::json;
 constexpr auto protocol = "2025-06-18";
 constexpr std::size_t maxFrame = 1024 * 1024;
+constexpr std::size_t maxDocument = 64 * 1024;
 enum class Phase { Fresh, Initializing, Ready };
 
 Json integer(int low, int high, int initial) {
@@ -41,12 +45,22 @@ struct Context {
     const LocalPolicy& policy;
     std::stop_token stop;
     SearchRequest::Clock::time_point submitted;
+    std::vector<Json>* found = nullptr; // Results to store after the answer.
 
     [[nodiscard]] SearchRequest::Clock::time_point deadline(const Json& args,
                                                             int fallback = 6000) const {
         return submitted + std::chrono::milliseconds(args.value("timeout_ms", fallback));
     }
 };
+// Milliseconds to read a paper. GROBID needs longer, and longer still to start.
+int readingTime(bool structure) {
+    const auto grobid = structure ? resolveGrobidPolicy() : GrobidPolicy{};
+    if (!grobid.on())
+        return 6000;
+    const auto start = grobid.url.empty() ? std::chrono::seconds(600) : std::chrono::seconds(0);
+    return static_cast<int>(
+        std::chrono::milliseconds(start + grobid.timeout + std::chrono::seconds(20)).count());
+}
 using Handler = Outcome<Json>(const Context&, const Json&);
 struct Tool {
     Json descriptor;
@@ -57,9 +71,13 @@ Handler searchPapers, openPaper, prepareVox, prepareItem, prepareSearch;
 
 enum class DocumentTool { Query, Tree, Skill };
 
+bool cachedKey(const std::string& key) {
+    return key.size() == 12 && key.find_first_not_of("0123456789abcdef") == key.npos;
+}
+
 template <DocumentTool tool> Outcome<Json> documentCall(const Context& context, const Json& args) {
     const auto& key = args.at("item_key").get_ref<const std::string&>();
-    const bool cached = key.size() == 12 && key.find_first_not_of("0123456789abcdef") == key.npos;
+    const bool cached = cachedKey(key);
     if (cached && args.contains("attachment_key"))
         return std::unexpected(
             Failure{"invalid_input", "Cached IDs do not take a Zotero attachment."});
@@ -72,7 +90,7 @@ template <DocumentTool tool> Outcome<Json> documentCall(const Context& context, 
     request.structure = true;
     request.completeStructure = true;
     request.stop = context.stop;
-    request.deadline = context.deadline(args);
+    request.deadline = context.deadline(args, readingTime(!cached));
     if constexpr (tool == DocumentTool::Query) {
         request.selector = args.at("selector").get_ref<const std::string&>();
         if (auto parsed = parseSelector(request.selector); !parsed)
@@ -89,10 +107,6 @@ template <DocumentTool tool> Outcome<Json> documentCall(const Context& context, 
         return std::unexpected(kCancelled);
     if (SearchRequest::Clock::now() >= request.deadline)
         return std::unexpected(kTimeout);
-    if (result->at("structure_page").at("truncated") == true)
-        return std::unexpected(
-            Failure{"response_too_large",
-                    "Select a smaller field or page with open_paper and want: [structure]."});
     auto& value = result->at("structure");
     if constexpr (tool == DocumentTool::Query)
         return Json{{"value", std::move(value)}};
@@ -149,9 +163,11 @@ Registry tools(bool allowRemote, McpProfile profile) {
         "search_papers",
         "Search the Paperseed cache, the research snapshot and external paper sources. "
         "External sources are used unless allow_providers is false in config.toml; research "
-        "requires PAPERBRIDGE_RESEARCH_SNAPSHOT. Diagnostics name every source left out. Returns "
+        "reads papers being written from the YAMS store and needs yams on PATH. Diagnostics "
+        "name every source left out. Returns "
         "compact hits; use detail=full for abstracts. Page with limit and offset. "
-        "timeout_ms covers the whole search.",
+        "timeout_ms covers the whole search. With paperseed_auto_download on, open-access PDFs of "
+        "the results are stored afterwards.",
         searchPapers);
     if (allowRemote) {
         auto& spec = registry.front().descriptor;
@@ -176,12 +192,14 @@ Registry tools(bool allowRemote, McpProfile profile) {
     add(reader("search_items"), libraryCall<LibraryRead::Items>, library);
     describe("query_paper",
              "Select a field such as sections[0].text or metadata.title by cached paper "
-             "ID or Zotero key. Use open_paper for paging. References and figures are not parsed.",
+             "ID or Zotero key. Use open_paper for paging. Has references[0].title and "
+             "figures[0].caption only for Zotero papers read by a configured GROBID.",
              documentCall<DocumentTool::Query>);
     if (profile == McpProfile::Full) {
         describe("get_paper_structure",
-                 "Read a heuristic paper tree by cached ID or Zotero key. Use open_paper "
-                 "for bounded outlines. References and figures are not parsed.",
+                 "Read a paper tree by cached ID or Zotero key. Use open_paper for bounded "
+                 "outlines. source.kind grobid has references, figures and heading levels; "
+                 "every other kind is split from text by known headings.",
                  documentCall<DocumentTool::Tree>);
         describe("prepare_paper_for_skill",
                  "Return a draft Markdown scaffold from untrusted paper text. Review "
@@ -197,22 +215,27 @@ Registry tools(bool allowRemote, McpProfile profile) {
                  "Read indexed attachment text first. Missing text can fall back to the library "
                  "PDF. Requires a configured Zotero library.",
                  libraryCall<LibraryRead::Pdf>);
-        describe("get_citations",
-                 "References (direction=refs), citing works (cited_by) or related works (related) "
-                 "of a paper by hit_id, DOI or arXiv ID. Queries OpenAlex, with Semantic Scholar "
-                 "as fallback, on every call: nothing is stored and refresh has no effect. "
-                 "include=[\"contexts\"] needs a Semantic Scholar key and uses its list order. "
-                 "Continue with next_offset. Needs allow_providers, which is on by default.",
-                 [](const Context& ctx, const Json& args) {
-                     return citations(ctx.policy, args, {ctx.stop, ctx.deadline(args, 8000)});
-                 });
+        describe(
+            "get_citations",
+            "References (direction=refs), citing works (cited_by) or related works (related) "
+            "of a paper by hit_id, DOI or arXiv ID. Lists come from OpenAlex, or else Semantic "
+            "Scholar, and are stored on this computer. A call sends a limited number of "
+            "requests: continue with next_offset, or repeat the call. refresh=true reads a "
+            "stored list again. include=[\"contexts\"] needs a Semantic Scholar key and uses "
+            "its list order. Needs allow_providers, which is on by default.",
+            [](const Context& ctx, const Json& args) {
+                return citations(ctx.policy, args, {ctx.stop, ctx.deadline(args, 8000)});
+            });
         auto access = schema::tool("resolve_source_access");
         access["description"] =
             "Route a DOI or source URL through the configured OpenURL resolver or EZproxy/"
-            "OpenAthens gateway. Provide exactly one of doi or url. Builds links offline: "
-            "holdings are not checked and no open-access copy is looked up. Open selected_url "
-            "only in the user's browser.";
-        add(std::move(access), [](const Context&, const Json& args) { return sourceAccess(args); });
+            "OpenAthens gateway. Provide exactly one of doi or url. For a DOI, asks the resolver "
+            "which providers offer the text; mode fallback first takes an open-access PDF from "
+            "Unpaywall. Open selected_url only in the user's browser, and only if "
+            "browser_open_allowed.";
+        add(std::move(access), [](const Context& ctx, const Json& args) {
+            return checkedAccess(args, {ctx.stop, ctx.deadline(args, 10000)});
+        });
         auto fetch = schema::tool("fetch_paper");
         fetch["inputSchema"]["properties"]["timeout_ms"] = integer(1, 300000, 120000);
         add(
@@ -249,7 +272,8 @@ Registry tools(bool allowRemote, McpProfile profile) {
                 tool == WriteTool::CreateItem || tool == WriteTool::CreateCollection;
             add(std::move(spec), run,
                 std::string(create ? "." : ". version is required.") +
-                    " Requires a cloud library and allow_writes = true in config.toml. Never "
+                    " Requires backend_mode cloud or hybrid and allow_writes = true in "
+                    "config.toml. Never "
                     "repeated automatically: after "
                     "write_unknown, read the library first.");
         }
@@ -267,7 +291,7 @@ Json failure(Failure error) {
             {"reason", error.reason},
             {"retryable",
              code == "timeout" || code == "rate_limited" || code == "provider_unavailable"},
-            {"try", Json::array({"paperbridge-cpp status"})},
+            {"try", Json::array({"paperbridge status"})},
             {"recovery", recoveryAction()}};
 }
 
@@ -373,11 +397,6 @@ Outcome<Json> prepareSearch(const Context& ctx, const Json& args) {
     return searchChunks(args, readAloud(ctx, args));
 }
 
-bool environment(const char* name) {
-    const auto* value = std::getenv(name);
-    return value && *value;
-}
-
 // Choose sources from the cache mode and the optional source list.
 Federation selectSources(const Json& args, Json& page) {
     const auto cache = args.value("cache", "auto");
@@ -401,7 +420,7 @@ Federation selectSources(const Json& args, Json& page) {
         if (all && !allowed)
             noteSource(page, "sources_skipped", "external", "provider_disabled");
     }
-    if (selected.research && !environment("PAPERBRIDGE_RESEARCH_SNAPSHOT") &&
+    if (selected.research && !workspaceReady() &&
         (selected.paperseed || selected.grimmory || !selected.external.empty())) {
         selected.research = false;
         noteSource(page, "sources_skipped", "research", "yams_not_ready");
@@ -457,6 +476,8 @@ Outcome<Json> searchPapers(const Context& context, const Json& args) {
     for (const auto& [list, entries] : notes.at("diagnostics").items())
         for (const auto& entry : entries)
             (*page)["diagnostics"][list].push_back(entry);
+    if (context.found && mirrors())
+        *context.found = mirrorable(*page);
     finishPage(*page, selected.detail);
     return page;
 }
@@ -506,7 +527,7 @@ Outcome<Json> openPaper(const Context& context, const Json& args) {
     OpenRequest request{hit, paper, view, args.value("max_chars", 8000uz),
                         args.value("offset", 0uz)};
     request.stop = context.stop;
-    request.deadline = context.deadline(args);
+    request.deadline = context.deadline(args, readingTime(wants("structure")));
     request.includeMetadata = wants("metadata");
     request.toc = wants("toc");
     request.structure = wants("structure");
@@ -551,7 +572,8 @@ Outcome<Json> openPaper(const Context& context, const Json& args) {
 }
 
 Json call(LibrarySession& library, const LocalPolicy& policy, const Registry& list, const Json& id,
-          const Json& params, std::stop_token stop, SearchRequest::Clock::time_point submitted) {
+          const Json& params, std::stop_token stop, SearchRequest::Clock::time_point submitted,
+          std::vector<Json>& found) {
     auto it = std::ranges::find_if(list, [&](const Tool& tool) {
         return params.contains("name") && tool.descriptor.at("name") == params.at("name");
     });
@@ -619,7 +641,7 @@ Json call(LibrarySession& library, const LocalPolicy& policy, const Registry& li
     // Validation admits null only for optional arguments. Treat it as absent.
     for (auto arg = args.begin(); arg != args.end();)
         arg = arg->is_null() ? args.erase(arg) : std::next(arg);
-    auto output = it->run({library, policy, stop, submitted}, args);
+    auto output = it->run({library, policy, stop, submitted, &found}, args);
     if (!output && it->run == openPaper) {
         const std::string_view code = output.error().code;
         if (code == "chapter_not_found")
@@ -664,6 +686,22 @@ Json call(LibrarySession& library, const LocalPolicy& policy, const Registry& li
     }
     auto data = output ? std::move(*output) : failure(output.error());
     auto text = data.dump();
+    const bool document = it->run == documentCall<DocumentTool::Query> ||
+                          it->run == documentCall<DocumentTool::Tree> ||
+                          it->run == documentCall<DocumentTool::Skill>;
+    if (document && text.size() > maxDocument) {
+        data = failure({"response_too_large", "The answer is over 64 KiB. Read it in pages."});
+        const auto& key = args.at("item_key").get_ref<const std::string&>();
+        Json page = {{cachedKey(key) ? "paper_id" : "item_key", key},
+                     {"want", Json::array({"structure"})},
+                     {"max_chars", 1000}};
+        for (const auto* name : {"attachment_key", "selector"})
+            if (args.contains(name))
+                page[name] = args.at(name);
+        data["try"] = Json::array({"paperbridge papers open --help"});
+        data["recovery"] = Json::array({{{"tool", "open_paper"}, {"arguments", std::move(page)}}});
+        text = data.dump();
+    }
     if (text.size() > maxFrame) {
         data = failure({"response_too_large", "Reduce limit or max_chars and retry."});
         text = data.dump();
@@ -700,6 +738,7 @@ class Calls {
     std::condition_variable changed;
     std::deque<std::shared_ptr<Job>> pending;
     bool closing = false;
+    Mirror* mirror = nullptr;
     std::jthread worker;
 
     void run() {
@@ -712,9 +751,10 @@ class Calls {
             auto job = pending.front();
             lock.unlock();
             std::string line;
+            std::vector<Json> found;
             try {
                 line = call(library, policy, list, job->id, job->params, job->stop.get_token(),
-                            job->submitted)
+                            job->submitted, found)
                            .dump();
             } catch (const std::exception&) {
                 library.pages.clear();
@@ -730,13 +770,15 @@ class Calls {
             changed.notify_all();
             lock.unlock();
             publish(line);
+            if (!found.empty() && mirror)
+                mirror->add(std::move(found));
             lock.lock();
         }
     }
 
 public:
-    Calls(const LocalPolicy& local, const Registry& schemas)
-        : policy(local), list(schemas), worker([this] { run(); }) {}
+    Calls(const LocalPolicy& local, const Registry& schemas, Mirror* background = nullptr)
+        : policy(local), list(schemas), mirror(background), worker([this] { run(); }) {}
 
     ~Calls() {
         std::unique_lock lock(mutex);
@@ -780,7 +822,11 @@ public:
 // A browser fetch can take minutes. It has its own worker, so it does not hold up other calls.
 // One worker also means one browser tab at a time.
 struct Lanes {
+    Mirror mirror;
     Calls calls, fetches;
+
+    Lanes(const LocalPolicy& policy, const Registry& list)
+        : mirror(policy), calls(policy, list, &mirror), fetches(policy, list) {}
 
     void cancel(const Json& id) {
         calls.cancel(id);
@@ -868,6 +914,7 @@ struct Tools::State {
     const LocalPolicy& policy;
     LibrarySession library{};
     Registry list = tools(true, McpProfile::Full);
+    std::vector<Json> found{};
 };
 
 Tools::Tools(const LocalPolicy& policy, int timeout)
@@ -887,13 +934,22 @@ Outcome<Json> Tools::run(std::string_view name, const Json& given) {
     if (!schema::accepts(args, schema, schema))
         return std::unexpected(
             Failure{"invalid_input", "A field is missing, out of range or not supported."});
-    return it->run({state->library, state->policy, {}, SearchRequest::Clock::now()}, args);
+    return it->run({state->library, state->policy, {}, SearchRequest::Clock::now(), &state->found},
+                   args);
+}
+
+void Tools::storeFound(
+    const std::function<void(const Json& hit, const Outcome<std::string>& id)>& each) {
+    const auto until = SearchRequest::Clock::now() + std::chrono::minutes(1);
+    for (const auto& hit : std::exchange(state->found, {}))
+        if (SearchRequest::Clock::now() < until)
+            each(hit, mirror(state->policy, hit, {{}, until}));
 }
 
 int serveMcp(const LocalPolicy& policy, bool allowGrimmory, McpProfile profile) {
     const auto list = tools(allowGrimmory, profile);
     std::cin.tie(nullptr);
-    Lanes calls{{policy, list}, {policy, list}};
+    Lanes calls{policy, list};
     Phase phase = Phase::Fresh;
     std::string line;
     char ch;

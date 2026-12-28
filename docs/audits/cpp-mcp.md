@@ -314,9 +314,10 @@ removal, to OpenAlex. This setting does not enable library access.
 Check `notices_checked` and `notices_failed`. An OpenAlex 404 appears in
 neither. `openalex_only_retracted` is an unconfirmed secondary signal.
 The secondary request gets at most 2500 ms of the remaining call budget.
-Neither service receives configured credentials. The resolver does not
-follow publisher links, fetch PDFs or consult Unpaywall. The output
-schema lists `oa_pdf_url` for Rust compatibility; C++ never returns it.
+OpenAlex receives `openalex_api_key` and `unpaywall_email` if they are set.
+With `unpaywall_email`, Unpaywall is asked at the same time for the best
+open-access PDF, returned as `oa_pdf_url`. A failure there only leaves it out.
+The resolver does not follow publisher links or fetch PDFs.
 Rust ignores `timeout_ms` on this tool. C++ validates and applies it.
 Other unknown arguments are ignored in both.
 
@@ -326,16 +327,8 @@ Other unknown arguments are ignored in both.
 {"name":"get_citations","arguments":{"hit_id":"doi:10.1234/river","direction":"cited_by","limit":10}}
 ```
 
-`direction` is `refs`, `cited_by` or `related`. Requires
-`PAPERBRIDGE_ALLOW_PROVIDERS=1`. Each call makes at most three OpenAlex
-requests and one Semantic Scholar request. Nothing is stored, so `refresh`
-has no effect and the list may change between pages.
-
-Semantic Scholar is used when OpenAlex fails or lists no references, and
-needs its key. With `include: ["contexts"]` it leads instead. The two
-services order lists differently: keep `include` fixed while paging. Rows
-without an identity use an offset but produce no hit. Neither service pages
-past 10,000 (`coverage[].capped`).
+`direction` is `refs`, `cited_by` or `related`. Lists are stored:
+[citation store](cpp-citations.md) has the sources, limits and format.
 
 ## Library changes (full only)
 
@@ -350,8 +343,9 @@ export PAPERBRIDGE_ALLOW_WRITES=1
 
 `create_item`, `update_item`, `delete_item` and the matching `_collection`
 tools change a cloud library. `backend_info.write_basic` is true only when
-both variables are set and `backend_mode` is `cloud`. `hybrid` and `local`
-are refused.
+both variables are set and `backend_mode` is `cloud` or `hybrid`. `local` is
+refused. In `hybrid` mode reads use Zotero on this computer and changes go to
+the cloud library, so a `version_conflict` can mean that Zotero has not synced.
 
 - Updates and deletes require `version`. A stale version returns
   `version_conflict` and changes nothing.
@@ -377,9 +371,13 @@ does not know Zotero's item types or fields.
 
 `resolve_source_access` takes one `doi` or `url` and returns a link through
 the configured endpoint. It reads the same `institution_*` settings as Rust,
-or `PAPERBRIDGE_INSTITUTION_*`. It contacts nothing: `holdings_status` is
-always `not_checked`. A DOI goes to the OpenURL resolver first, then the
+or `PAPERBRIDGE_INSTITUTION_*`. A DOI goes to the OpenURL resolver first, then the
 gateway. A URL uses only the gateway.
+
+With providers enabled, a DOI is also looked up in the library's OpenURL
+resolver. `holdings_status` is `available`, `unavailable`, `unparsed` (the
+answer was not understood), `error` or `not_checked`. HTML menus, Alma and SFX
+answers are read. The mode `fallback` prefers an open-access PDF.
 
 ## External bibliographic search
 
@@ -447,8 +445,26 @@ The server pages the merged window, not the upstream catalogs. Use
 recomputes the window; changes upstream may change the order.
 `sources_failed` and `sources_skipped` describe partial results.
 
-### Offline research workspace
+### Research from YAMS
 
+`research` runs the user's `yams` (`src/app/yams.cpp`). It needs `yams` on the `PATH` of the
+server, which some hosts set to little more than `/usr/bin`. Without it the source is left out
+with `yams_not_ready`. Each call has at most 20 seconds and 4 MiB of output.
+
+- Search: `yams search --query=TEXT --json --show-hash --limit N --no-session`. Hits below a
+  folder `research/` count if they are a PDF or in a folder `paper-NAME`. All hits of one paper
+  become one result with the ID of its best readable part.
+- Open: the hash must belong to such a paper. For a folder, `yams list` gives its parts, which
+  are joined in the order main, abstract, introduction, design, evaluation, results, related
+  work, conclusion, appendix.
+- `content_state` is `stale` when `yams cat` cannot read any part.
+
+`test_live_workspace` uses a stand-in `yams`. It is a shell script, so the test is skipped on
+Windows. On the real store of one user, 7 searches took 0.1 to 0.2 s and all hits opened.
+
+### Research from an export
+
+`PAPERBRIDGE_RESEARCH_SNAPSHOT` replaces YAMS with a file.
 Use a trusted YAMS search export from a dedicated workspace. Each
 immediate child directory of the root represents one paper. Example
 for an isolated fixture with an absolute root:
@@ -462,14 +478,14 @@ PAPERBRIDGE_RESEARCH_SNAPSHOT="$root/export.json" paperbridge-cpp serve
 The exporter reads matching hashes via `yams cat --hash` within a shared
 30-second budget. It creates a new 0600 file, at most 4 MiB. Only export
 trusted search results: the path filter is not a hash ownership check.
-The MCP server never runs YAMS or opens paths from the export. Select
+With an export the server does not run YAMS, and never opens paths from it. Select
 `sources: ["research"]` (alias `yams`); the default remains Paperseed.
 
 The first fragment in section order (main first) supplies the title and
 `research:<hash>`. Only matching fragments in this export are assembled.
 Changing the search window may change the anchor. Unreadable or binary
 blobs do not contribute text. A project without readable text is stale.
-Re-export to refresh; there is no PDF extraction or live daemon fallback.
+Re-export to refresh; there is no PDF extraction.
 
 ### Provider credentials
 
@@ -540,6 +556,13 @@ One worker executes tool calls in arrival order. The reader handles ping,
 tool listing and cancellation without waiting for provider I/O. At most
 eight calls, including the running call, can be pending. Further calls
 receive `-32000`. Search budgets include queue time.
+
+`fetch_paper` has a second worker. With `paperseed_auto_download` a third thread
+(`src/app/mirror.cpp`) stores results after a search. It shares two things with the workers: the
+corpus, whose lock file also excludes threads of one process, and the loaded catalog, which is
+read-only behind a mutex. At most 50 results wait, each gets one try, and the thread stops with the
+server. A test searches and opens papers while it stores; TSan reports nothing. The TLA+ model has
+one worker and does not cover this thread.
 
 Cancel a pending call with the same request ID and type:
 

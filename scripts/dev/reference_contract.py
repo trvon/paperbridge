@@ -8,8 +8,11 @@ import os
 import selectors
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -185,3 +188,32 @@ def main():
 
 if __name__ == '__main__':
     main()
+
+
+def run_tests(workers):
+    """Runs the calling suite. Its tests must not share a home, server or file."""
+    loader, names = unittest.defaultTestLoader, sys.argv[1:]
+    module = sys.modules["__main__"]
+    suite = loader.loadTestsFromNames(names, module) if names else None
+    stack, cases = [suite or loader.loadTestsFromModule(module)], []
+    while stack:
+        item = stack.pop()
+        stack.extend(item) if isinstance(item, unittest.TestSuite) else cases.append(
+            item
+        )
+
+    def run(case):
+        result = unittest.TestResult()
+        case.run(result)
+        return result
+
+    with ThreadPoolExecutor(workers) as pool:
+        results = list(pool.map(run, cases))
+    bad = [entry for result in results for entry in result.failures + result.errors]
+    for case, text in bad:
+        print(f"{case}\n{text}", file=sys.stderr)
+    skipped = sum(len(result.skipped) for result in results)
+    print(
+        f"Ran {len(cases)} tests, {len(bad)} failed, {skipped} skipped", file=sys.stderr
+    )
+    sys.exit(bool(bad))

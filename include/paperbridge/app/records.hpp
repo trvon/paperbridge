@@ -1,5 +1,5 @@
 #pragma once
-#include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -14,6 +14,8 @@ namespace paperbridge {
                                                 std::string_view id);
 // Adds newly stored text to the search index. Returns false if that failed.
 bool indexStored(const std::filesystem::path& root);
+// Incrementally indexes a single newly imported paper record. Returns false if that failed.
+bool indexStoredPaper(const std::filesystem::path& root, const nlohmann::json& paper);
 // The public summary of a corpus.json row.
 [[nodiscard]] nlohmann::json paperSummary(const std::filesystem::path& root,
                                           const nlohmann::json& row);

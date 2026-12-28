@@ -11,7 +11,18 @@
 
 namespace paperbridge {
 
-enum class SettingKind { Switch, Number, Choice, Text, Path, Key, Https, CloudBase, LocalBase };
+enum class SettingKind {
+    Switch,
+    Number,
+    Choice,
+    Text,
+    Path,
+    Key,
+    Https,
+    Service,
+    CloudBase,
+    LocalBase
+};
 
 struct Setting {
     std::string_view name;
@@ -53,6 +64,8 @@ struct SettingChange {
 // Null if the address may receive library requests.
 [[nodiscard]] const char* zoteroBaseProblem(std::string_view base, bool cloud);
 [[nodiscard]] bool isLoopback(std::string_view base);
+// Also http, for a service in the user's own network.
+[[nodiscard]] bool isServiceAddress(std::string_view url);
 [[nodiscard]] bool isHttpsEndpoint(std::string_view url);
 [[nodiscard]] bool isZoteroKey(std::string_view key);
 

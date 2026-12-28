@@ -1,6 +1,9 @@
 #pragma once
 #include <string>
-#include <CLI/CLI.hpp>
+
+namespace CLI {
+class App;
+}
 
 namespace paperbridge {
 // A completion script for bash, fish or zsh with every command and option of the program.

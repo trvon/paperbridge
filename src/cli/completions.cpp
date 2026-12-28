@@ -1,4 +1,5 @@
 #include "completions.hpp"
+#include <CLI/CLI.hpp>
 
 #include <algorithm>
 #include <set>

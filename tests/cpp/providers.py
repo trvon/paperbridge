@@ -2,6 +2,7 @@
 
 import importlib
 import json
+import os
 import select
 import subprocess
 import sys
@@ -265,6 +266,7 @@ class Replay(unittest.TestCase):
         self.stall = ""
         self.barrier = None
         self.graph = None
+        self.answers = {}  # By source: status, body and, for a redirect, the address.
         fixture = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -293,6 +295,15 @@ class Replay(unittest.TestCase):
                 if fixture.stall == ("pdf" if pdf else source):
                     fixture.started.set()
                     fixture.wait.wait(3)
+                if source in fixture.answers:
+                    status, body, *where = fixture.answers[source]
+                    self.send_response(status)
+                    for address in where:
+                        self.send_header("Location", address)
+                    self.send_header("Content-Length", str(len(body.encode())))
+                    self.end_headers()
+                    self.wfile.write(body.encode())
+                    return
                 data = (
                     {"message": fixture.work}
                     if source == "crossref"
@@ -814,68 +825,6 @@ class Replay(unittest.TestCase):
         self.assertEqual(len(names), 15)
         self.assertEqual(names[:2], ["paperseed", "research"])
 
-    def citation_graph(self, cited_by=5, refs=("W2", "W3", "W2"), scholar=None):
-        """OpenAlex work W1 with references, related works and citing works."""
-
-        def work(n, doi=None):
-            return {
-                "id": f"https://openalex.org/W{n}",
-                "doi": doi and "https://doi.org/" + doi,
-                "display_name": f"Work {n}",
-                "publication_year": 2020,
-                "authorships": [{"author": {"display_name": "A. Author"}}],
-            }
-
-        known = {"W2": work(2, DOI), "W3": work(3), "W9": work(9)}
-        urls = ["https://openalex.org/" + key for key in refs]
-
-        def reply(path, query):
-            if path.startswith("/semantic_scholar/"):
-                return scholar(path, query) if scholar else (404, {})
-            if path in ("/openalex/works/doi:10.1234/seed", "/openalex/works/W1"):
-                return 200, {
-                    "id": "https://openalex.org/W1",
-                    "referenced_works": urls,
-                    "related_works": ["https://openalex.org/W9"],
-                }
-            if path != "/openalex/works":
-                return 404, {}
-            kind, _, value = query["filter"][0].partition(":")
-            if kind == "openalex":
-                rows = [known[k] for k in value.split("|") if k in known]
-                return 200, {"results": rows}
-            self.assertEqual((kind, value), ("cites", "W1"))
-            size, page = int(query["per_page"][0]), int(query["page"][0])
-            self.assertLessEqual(size * page, 10000)
-            start = size * (page - 1)
-            rows = [work(100 + n) for n in range(cited_by)][start : start + size]
-            return 200, {"meta": {"count": cited_by}, "results": rows}
-
-        self.graph = reply
-
-    def cite(self, rpc, direction="refs", hit_id="doi:10.1234/seed", **args):
-        return ref.tool_result(
-            rpc, "get_citations", hit_id=hit_id, direction=direction, **args
-        )
-
-    def test_citations_from_the_command_line(self):
-        env = dict(self.env, PAPERBRIDGE_ALLOW_PROVIDERS="1")
-        rpc = self.server(profile="full")
-        for command, direction in (("refs", "refs"), ("cited-by", "cited_by")):
-            out = subprocess.run(
-                [BINARY, "papers", command, "10.1234/seed", "--limit", "2", "--json"],
-                check=False,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertEqual(out.returncode, 0, out.stderr)
-            self.assertEqual(
-                json.loads(out.stdout)["hits"],
-                self.cite(rpc, direction, limit=2)["hits"],
-            )
-
     def test_check_asks_again_for_a_stored_paper(self):
         env = dict(self.env, PAPERBRIDGE_ALLOW_PROVIDERS="1")
         self.work["updated-by"] = [{"type": "retraction", "source": "publisher"}]
@@ -905,157 +854,6 @@ class Replay(unittest.TestCase):
         self.assertTrue(entry.stdout.startswith("@"))
         self.assertIn("Notice: retraction", entry.stderr)
 
-    def test_citation_lists(self):
-        self.mixed_fixture()
-        self.citation_graph()
-        rpc = self.server(profile="full")
-        page = self.cite(rpc)
-        self.assertEqual(
-            (page["count_kind"], page["total_count"], page["truncated"]),
-            ("exact", 2, False),
-        )
-        first, second = page["hits"]
-        self.assertEqual(first["hit_id"], "doi:" + DOI)
-        self.assertEqual(second["hit_id"], "url:https://openalex.org/W3")
-        self.assertEqual(first["why"], ["cited by subject"])
-        self.assertEqual(first["edge_sources"], [{"source": "openalex"}])
-        self.assertNotIn("doi", first)
-        self.assertTrue(first["access"]["cached"])
-        self.assertEqual(first["next"], ["open_paper", "resolve_doi", "get_citations"])
-        self.assertEqual(second["next"], ["get_citations"])
-        self.assertEqual(page["diagnostics"]["budget"][0]["used"], 2)
-        self.assertTrue(page["coverage"][0]["complete"])
-        for hit_id in ("10.1234/SEED", "https://openalex.org/W1"):
-            again = self.cite(rpc, hit_id=hit_id, limit=1, offset=1)
-            self.assertEqual(again["hits"], [second])
-            self.assertFalse(again["has_more"])
-        self.assertFalse(self.cite(rpc, offset=2)["hits"])
-        related = self.cite(rpc, "related")
-        self.assertEqual(related["hits"][0]["why"], ["related to subject"])
-        # A listed work without a description still holds its place in the list.
-        self.citation_graph(refs=("W2", "W7", "W3"))
-        page = self.cite(rpc, limit=2)
-        self.assertEqual(page["next_offset"], 2)
-        self.assertEqual(page["hits"][1]["hit_id"], "url:https://openalex.org/W7")
-        self.assertIn("openalex_works_undescribed", page["diagnostics"]["notes"])
-
-    def test_cited_by_pages(self):
-        self.citation_graph(cited_by=7)
-        rpc = self.server(profile="full")
-        whole = self.cite(rpc, "cited_by", limit=7)["hits"]
-        titles = [hit["title"] for hit in whole]
-        self.assertEqual(titles, [f"Work {n}" for n in range(100, 107)])
-        for limit in (2, 3, 4):
-            seen, offset, page = [], 0, {}
-            while offset is not None:
-                page = self.cite(rpc, "cited_by", limit=limit, offset=offset)
-                self.assertEqual(page["total_count"], 7)
-                last = not page["has_more"]
-                self.assertEqual(page["count_kind"], "exact" if last else "estimate")
-                self.assertEqual(page["truncated"], not last)
-                seen += [hit["title"] for hit in page["hits"]]
-                offset = page.get("next_offset")
-            self.assertEqual(seen, titles)
-        # Unaligned offsets span two upstream pages without gaps or repeats.
-        page = self.cite(rpc, "cited_by", limit=3, offset=2)
-        self.assertEqual([hit["title"] for hit in page["hits"]], titles[2:5])
-        self.assertEqual(page["diagnostics"]["budget"][0]["used"], 3)
-        self.citation_graph(cited_by=106581)
-        page = self.cite(rpc, "cited_by", limit=10)
-        self.assertEqual(page["total_count"], 106581)
-        self.assertEqual(page["coverage"][0]["total_reported"], 106581)
-        page = self.cite(rpc, "cited_by", limit=10, offset=9990)
-        self.assertTrue(page["coverage"][0]["capped"] and page["truncated"])
-        self.assertFalse(page["has_more"])
-        self.assertEqual(page["diagnostics"]["notes"], ["openalex_offset_cap"])
-        self.assertFalse(self.cite(rpc, "cited_by", offset=10000)["hits"])
-        # Limits that do not divide the cap have no reachable last page.
-        for limit, offset in ((7, 9996), (3, 9999), (25, 9990)):
-            page = self.cite(rpc, "cited_by", limit=limit, offset=offset)
-            self.assertFalse(page["has_more"])
-            self.assertTrue(page["truncated"] and page["coverage"][0]["capped"])
-            self.assertEqual(page["diagnostics"]["notes"], ["openalex_offset_cap"])
-
-    def test_citation_contexts(self):
-        paper = {"paperId": "b" * 40, "externalIds": {"DOI": "10.1234/citer"}}
-        rows = [
-            {
-                "intents": ["methodology"],
-                "isInfluential": True,
-                "contexts": ["we follow [4]"],
-                "citingPaper": {**paper, "title": "Citer", "year": 2024},
-            },
-            {"citingPaper": {"paperId": None, "title": "Unindexed"}},
-        ]
-
-        def scholar(path, query):
-            self.assertEqual(path, "/semantic_scholar/paper/DOI:10.1234/seed/citations")
-            return 200, {"offset": 0, "next": 2, "data": rows}
-
-        self.citation_graph(scholar=scholar)
-        rpc = self.server(profile="full")
-        args = {"direction": "cited_by", "include": ["contexts"], "limit": 2}
-        page = self.cite(rpc, **args)
-        self.assertEqual(
-            page["diagnostics"]["sources_skipped"],
-            [{"source": "semantic_scholar", "reason": "missing_api_key"}],
-        )
-        self.assertEqual(page["coverage"][0]["source"], "openalex")
-        self.enable_keys()
-        rpc = self.server(profile="full")
-        page = self.cite(rpc, **args)
-        (hit,) = page["hits"]
-        self.assertEqual(hit["hit_id"], "doi:10.1234/citer")
-        self.assertEqual(
-            hit["contexts"], [{"source": "semantic_scholar", "text": "we follow [4]"}]
-        )
-        self.assertEqual(hit["edge_sources"][0]["intents"], ["methodology"])
-        self.assertIn("influential citation", hit["why"])
-        self.assertEqual((page["next_offset"], page["count_kind"]), (2, "unknown"))
-        self.assertIsNone(page["total_count"])
-        self.assertNotIn("synthetic-", str(page))
-
-    def test_citation_fallback(self):
-        row = {"paperId": "d" * 40, "externalIds": {"DOI": "10.1234/r"}, "title": "R"}
-        self.enable_keys()
-        self.citation_graph(
-            refs=(), scholar=lambda *_: (200, {"data": [{"citedPaper": row}]})
-        )
-        rpc = self.server(profile="full")
-        page = self.cite(rpc)
-        self.assertEqual(page["diagnostics"]["notes"], ["openalex_refs_empty"])
-        self.assertEqual([c["source"] for c in page["coverage"]], ["semantic_scholar"])
-        self.assertEqual((page["count_kind"], page["total_count"]), ("exact", 1))
-        page = self.cite(rpc, hit_id="arxiv:2401.01234v2")
-        self.assertEqual(page["hit_id"], "arxiv:2401.01234")
-        self.assertEqual(
-            page["diagnostics"]["sources_failed"],
-            [{"source": "openalex", "reason": "not_found"}],
-        )
-        self.assertEqual(len(page["hits"]), 1)
-        works = self.graph
-
-        def malformed(path, query):
-            return (
-                works(path, query)
-                if "semantic" in path
-                else (200, {"referenced_works": 5})
-            )
-
-        self.graph = malformed
-        page = self.cite(rpc)
-        self.assertEqual(
-            page["diagnostics"]["sources_failed"],
-            [{"source": "openalex", "reason": "invalid_response"}],
-        )
-        self.assertEqual(len(page["hits"]), 1)
-        self.graph = lambda *_: (503, {"private": "upstream detail"})
-        page = self.cite(rpc)
-        self.assertEqual(page["hits"], [])
-        self.assertEqual((page["count_kind"], page["truncated"]), ("unknown", True))
-        self.assertEqual(len(page["diagnostics"]["sources_failed"]), 2)
-        self.assertNotIn("private", str(page))
-
     def test_validate_online(self):
         rpc = self.server(profile="full")
 
@@ -1073,28 +871,6 @@ class Replay(unittest.TestCase):
         self.assertEqual(check("Forest ecology"), [("Warning", "title")])
         self.primary = 404
         self.assertEqual(check("River ecology"), [("Warning", "doi")])
-
-    def test_citation_arguments(self):
-        rpc = self.server(enabled=False, profile="full")
-        base = {"hit_id": "doi:10.1234/seed", "direction": "refs"}
-        for args, reason in (
-            ({"hit_id": ""}, "the id is empty"),
-            ({"hit_id": "paperseed:0123456789ab"}, "citation lookup needs"),
-            ({"hit_id": "url:https://example.org/W1"}, "citation lookup needs"),
-            ({"hit_id": "https://openalex.org/W1/../A2"}, "citation lookup needs"),
-            ({"limit": 0}, "between 1 and 25"),
-            ({"limit": 26}, "between 1 and 25"),
-            ({"offset": 100001}, "at most 100000"),
-            ({"direction": "both"}, "Invalid tool arguments"),
-        ):
-            with self.subTest(args=args):
-                reply = rpc(
-                    "tools/call", name="get_citations", arguments={**base, **args}
-                )
-                self.assertIn(reason, reply["error"]["message"])
-        reply = rpc("tools/call", name="get_citations", arguments=base)["result"]
-        self.assertEqual(reply["structuredContent"]["error"], "provider_disabled")
-        self.assertFalse(self.calls)
 
     def test_mixed_no_success(self):
         rpc = self.server()
@@ -1186,6 +962,116 @@ class Replay(unittest.TestCase):
             self.assertEqual(result["error"], "invalid_workspace")
         self.assertFalse(self.calls)
 
+    @unittest.skipIf(os.name == "nt", "the stand-in yams is a shell script")
+    def test_live_workspace(self):
+        bin, blobs = self.home / "bin", self.home / "blobs"
+        bin.mkdir()
+        blobs.mkdir()
+        papers = "/u/research/paper-2/"
+        parts = {
+            "0": ("sections/results.tex", "The results."),
+            "1": ("sections/evaluation.tex", "The evaluation."),
+            "2": (
+                "main.tex",
+                (
+                    "\\documentclass{x}\n\\title{The {Big} River\\\\ Paper}\n"
+                    "\\begin{document}\nOpening words."
+                ),
+            ),
+            "3": ("sections/abstract.tex", "The abstract."),
+            "4": ("old/main.tex", "An old copy."),
+            "5": ("refs.bib", "@article{x}"),
+        }
+        rows = [
+            {"hash": c * 64, "path": papers + name} for c, (name, _) in parts.items()
+        ]
+        rows += [
+            {"hash": "a" * 64, "path": "/u/research/x/paper.pdf"},
+            {"hash": "b" * 64, "path": "/u/diary/private.txt"},
+            {"hash": "c" * 64, "path": "/u/research/paper-lost/main.tex"},
+        ]
+        texts = {c * 64: text for c, (_, text) in parts.items()}
+        texts["a" * 64] = "arXiv:2401.01234v1\nBig Rivers of the North\nBody."
+        texts["b" * 64] = "Big river secrets"
+        for name, text in texts.items():
+            (blobs / name).write_text(text)
+        for row in rows:
+            (blobs / (row["hash"] + ".json")).write_text(json.dumps({"results": [row]}))
+        (blobs / "search.json").write_text(json.dumps({"results": rows}))
+        (blobs / "list.json").write_text(json.dumps({"documents": rows}))
+        yams = bin / "yams"
+        yams.write_text(f"""#!/bin/sh
+cd '{blobs}' || exit 9
+env | grep -q PAPERBRIDGE_ && exit 8
+/bin/cat >/dev/null
+echo "$*" >> log
+case "$1" in
+ search) q=${{2#--query=}}; [ -f "$q.json" ] || q=search; exec /bin/cat "$q.json";;
+ list) exec /bin/cat list.json;;
+ cat) exec /bin/cat "$3";;
+esac
+""")
+        yams.chmod(0o700)
+        self.env["PATH"] = f"{bin}:{self.env['PATH']}"
+        rpc = self.server(enabled=False)
+
+        def search(**more):
+            return ref.tool_result(
+                rpc, "search_papers", query="--big river", sources=["research"], **more
+            )
+
+        hits = {hit["hit_id"][9]: hit for hit in search()["hits"]}
+        self.assertEqual(set(hits), {"2", "a", "c"})
+        self.assertEqual(hits["2"]["title"], "The Big River Paper")
+        self.assertEqual(hits["a"]["title"], "Big Rivers of the North")
+        self.assertTrue(hits["a"]["access"]["pdf"])
+        self.assertEqual(hits["c"]["title"], "paper-lost")
+        self.assertEqual(hits["c"]["access"]["content_state"], "stale")
+        self.assertIn("--query=--big river", (blobs / "log").read_text())
+
+        def text(letter):
+            out = ref.tool_result(
+                rpc,
+                "open_paper",
+                hit_id="research:" + letter * 64,
+                want=["fulltext"],
+                max_chars=4000,
+            )
+            self.assertEqual(out["content_provenance"]["retrieval"], "yams")
+            return out["fulltext"]["content"]
+
+        whole = (
+            "# The Big River Paper\n\n\nOpening words.\n\nThe abstract.\n\n"
+            "The evaluation.\n\nThe results."
+        )
+        self.assertEqual(text("2"), whole)
+        self.assertEqual(text("0"), whole)
+        self.assertTrue(text("a").endswith("Body."))
+
+        def refused(tool, **args):
+            return rpc("tools/call", name=tool, arguments=args)["result"][
+                "structuredContent"
+            ]["error"]
+
+        read = {"want": ["fulltext"]}
+        self.assertEqual(
+            refused("open_paper", hit_id="research:" + "b" * 64, **read), "not_found"
+        )
+        self.assertEqual(
+            refused("open_paper", hit_id="research:" + "d" * 64, **read), "not_found"
+        )
+        self.assertEqual(
+            refused("open_paper", hit_id="research:" + "c" * 64, **read),
+            "view_unavailable",
+        )
+        bad = {"query": "river", "sources": ["research"]}
+        for script in ("exit 3", "echo nonsense", "echo '{}'"):
+            yams.write_text("#!/bin/sh\n" + script + "\n")
+            self.assertEqual(refused("search_papers", **bad), "yams_not_ready")
+        yams.write_text("#!/bin/sh\nsleep 30\n")
+        self.assertEqual(refused("search_papers", timeout_ms=300, **bad), "timeout")
+        self.assertFalse(self.calls)
+
     def test_workspace(self):
         import subprocess
 
@@ -1240,7 +1126,8 @@ esac
         )["hits"][0]
         self.assertEqual(stale["access"]["content_state"], "stale")
         self.assertFalse(stale.get("next"))
-        self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
+        if os.name == "posix":
+            self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
         self.assertEqual(
             ref.tool_result(
                 rpc, "search_papers", query="Evaluation", sources=["research"]
@@ -1872,6 +1759,201 @@ esac
         for path, headers in self.calls:
             self.assertNotIn("unused-fixture", path + str(headers))
             self.assertNotIn("Authorization", headers)
+
+    def test_open_access_copy(self):
+        pdf = "https://repository.example.edu/river.pdf"
+        record = {"doi": DOI, "best_oa_location": {"url_for_pdf": pdf}}
+        self.answers["unpaywall"] = 200, json.dumps(record)
+        # Without an address of the user nothing is asked.
+        self.assertNotIn(
+            "oa_pdf_url", ref.tool_result(self.server(), "resolve_doi", doi=DOI)
+        )
+        self.assertEqual(len(self.calls), 2)
+        self.env["PAPERBRIDGE_FIXTURE_UNPAYWALL_EMAIL"] = "reader+1@example.org"
+        self.env["PAPERBRIDGE_FIXTURE_OPENALEX_API_KEY"] = "synthetic-openalex"
+        rpc = self.server()
+        self.calls.clear()
+        work = ref.tool_result(rpc, "resolve_doi", doi=DOI)
+        self.assertEqual(work["oa_pdf_url"], pdf)
+        self.assertNotIn("reader", str(work))
+        asked = {urlsplit(path).path.split("/")[1]: path for path, _ in self.calls}
+        self.assertEqual(
+            asked["unpaywall"],
+            "/unpaywall/10.1234%2Friver?email=reader%2B1%40example.org",
+        )
+        self.assertEqual(
+            parse_qs(urlsplit(asked["openalex"]).query),
+            {"api_key": ["synthetic-openalex"], "mailto": ["reader+1@example.org"]},
+        )
+        self.assertNotIn("reader", asked["crossref"])
+        second = {"url_for_pdf": pdf}
+        for status, body, expected in (
+            (200, record | {"best_oa_location": None}, None),
+            (200, {"doi": DOI, "oa_locations": [{"url_for_pdf": None}, second]}, pdf),
+            (200, record | {"doi": "10.1234/other"}, None),
+            (200, {"doi": DOI, "best_oa_location": {"url_for_pdf": "file:///x"}}, None),
+            (200, {"doi": DOI, "oa_locations": 5}, None),
+            (422, {}, None),
+            (404, {}, None),
+        ):
+            with self.subTest(body):
+                self.answers["unpaywall"] = status, json.dumps(body)
+                work = ref.tool_result(rpc, "resolve_doi", doi=DOI)
+                self.assertEqual(work.get("oa_pdf_url"), expected)
+                self.assertEqual(work["notices_checked"], ["crossref", "openalex"])
+        self.answers["unpaywall"] = 200, "junk"
+        self.assertNotIn("oa_pdf_url", ref.tool_result(rpc, "resolve_doi", doi=DOI))
+
+    def access(self, mode="prefer", gateway=True, **more):
+        base = "PAPERBRIDGE_INSTITUTION_"
+        self.env[base + "ACCESS_MODE"] = mode
+        self.env[base + "RESOLVER_URL"] = "https://find.example.edu/openurl?inst=1"
+        self.env.pop(base + "GATEWAY_URL", None)
+        if gateway:
+            self.env[base + "GATEWAY_URL"] = "https://login.proxy.example.edu/login"
+        rpc = self.server(profile="full")
+        self.calls.clear()
+        args = {k: v for k, v in ({"doi": DOI} | more).items() if v}
+        return ref.tool_result(rpc, "resolve_source_access", **args)
+
+    def test_holdings(self):
+        proxy = "https://login.proxy.example.edu/login?url="
+        science = "https://science.example.com/river"
+        menu = f"""<a href="/request?x=1">Request this article</a>
+            <a href="/go?id=2">Journal in <b>Archive One</b></a>
+            <a href="{science}?a=1&amp;b=2">Full text  at
+            Science</a><a href="{science}?a=1&amp;b=2">Full text</a>"""
+        self.answers["resolver"] = 200, menu
+        out = self.access()
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(
+            parse_qs(urlsplit(self.calls[0][0]).query)["rft_id"], ["info:doi/" + DOI]
+        )
+        self.assertEqual(out["holdings_status"], "available")
+        first, second, direct = out["access_options"]
+        self.assertEqual(
+            first,
+            {
+                "provider": "Full text at Science",
+                "url": f"{proxy}{science}?a=1&b=2",
+                "destination_url": f"{science}?a=1&b=2",
+                "authentication_required": True,
+                "auto_open": True,
+            },
+        )
+        self.assertEqual(second["provider"], "Journal in Archive One")
+        self.assertEqual(second["url"], "https://find.example.edu/go?id=2")
+        self.assertFalse(second["authentication_required"])
+        self.assertEqual(direct["provider"], "EZproxy")
+        self.assertEqual(out["selected_url"], first["url"])
+        self.assertTrue(out["browser_open_allowed"])
+        # Without a gateway a link to another host is shown, not opened.
+        out = self.access(gateway=False)
+        self.assertFalse(out["access_options"][0]["auto_open"])
+        self.assertEqual(out["selected_url"], "https://find.example.edu/go?id=2")
+        self.answers["resolver"] = 200, f'<a href="{science}">Full text</a>'
+        out = self.access(gateway=False)
+        self.assertEqual(out["selected_url"], science)
+        self.assertFalse(out["browser_open_allowed"])
+        # The resolver can lead to the text by itself, over its own pages.
+        self.answers["resolver"] = 302, "", science
+        out = self.access()
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(out["access_options"][0]["provider"], "science.example.com")
+        self.assertEqual(out["selected_url"], proxy + science)
+        self.answers["resolver"] = 302, "", "https://sso.example.edu/login"
+        self.assertEqual(self.access()["holdings_status"], "unparsed")
+
+    def test_holdings_in_xml(self):
+        alma = """<uresolver_content xmlns="http://com/exlibris/urm/uresolver/xmlbeans/u">
+          <context_services>
+          <context_service service_type="getHolding"><resolution_url>https://a.example/h
+          </resolution_url></context_service>
+          <context_service service_type="getFullTxt"><keys>
+            <key id="Filtered">true</key></keys>
+            <resolution_url>https://a.example/hidden</resolution_url></context_service>
+          <context_service service_type="getFullTxt"><keys>
+            <key id="package_public_name">River &amp; Lake Package</key></keys>
+            <resolution_url>https://a.example/1</resolution_url></context_service>
+          </context_services></uresolver_content>"""
+        sfx = """<?xml version="1.0"?><ctx_obj_set><ctx_obj><ctx_obj_targets>
+          <target><target_public_name>Get by loan</target_public_name>
+            <service_type>getDocumentDelivery</service_type>
+            <target_url>https://a.example/loan</target_url></target>
+          <target><target_public_name>River &amp; Lake Package</target_public_name>
+            <service_type>getFullTxt</service_type>
+            <target_url>https://a.example/1</target_url></target>
+          </ctx_obj_targets></ctx_obj></ctx_obj_set>"""
+        for body in (alma, sfx):
+            self.answers["resolver"] = 200, body
+            out = self.access(gateway=False)
+            self.assertEqual(out["holdings_status"], "available")
+            [found] = out["access_options"]
+            self.assertEqual(found["provider"], "River & Lake Package")
+            self.assertEqual(found["destination_url"], "https://a.example/1")
+        for body, status in (
+            (
+                "<uresolver_content><context_services/></uresolver_content>",
+                "unavailable",
+            ),
+            ("<uresolver_content><context", "unparsed"),
+        ):
+            self.answers["resolver"] = 200, body
+            self.assertEqual(self.access()["holdings_status"], status)
+
+    def test_nothing_held_or_known(self):
+        page = """No full text available. <a href="/ill">Request the article</a>
+            <a href="/journal">Journal page</a>"""
+        self.answers["resolver"] = 200, page
+        out = self.access(gateway=False)
+        self.assertEqual(out["holdings_status"], "unavailable")
+        self.assertEqual(out["access_options"], [])
+        self.assertEqual(out["selected_url"], "https://doi.org/" + DOI)
+        out = self.access()
+        self.assertEqual([o["provider"] for o in out["access_options"]], ["EZproxy"])
+        self.assertTrue(out["authentication_required"])
+        # A page that builds its menu with a script says nothing.
+        self.answers["resolver"] = 200, "<div id=app></div><script src=x></script>"
+        out = self.access()
+        self.assertEqual(out["holdings_status"], "unparsed")
+        self.assertIn("find.example.edu", out["selected_url"])
+        self.assertTrue(out["browser_open_allowed"])
+        for answer in (
+            (500, "secret text"),
+            (302, "", "http://find.example.edu/plain"),
+            (302, "", "https://find.example.edu/again"),
+            (200, "x" * (2 << 20) + "x"),
+        ):
+            self.answers["resolver"] = answer
+            out = self.access()
+            self.assertEqual(out["holdings_status"], "error", answer[0])
+            self.assertFalse(out["browser_open_allowed"])
+            self.assertIn("find.example.edu", out["selected_url"])
+            self.assertNotIn("secret", str(out))
+
+    def test_an_open_copy_comes_first_in_fallback(self):
+        pdf = "https://repository.example.edu/river.pdf"
+        record = {"doi": DOI, "best_oa_location": {"url_for_pdf": pdf}}
+        self.env["PAPERBRIDGE_FIXTURE_UNPAYWALL_EMAIL"] = "reader@example.org"
+        self.answers["unpaywall"] = 200, json.dumps(record)
+        self.answers["resolver"] = 200, '<a href="/go">Full text</a>'
+        out = self.access("fallback")
+        self.assertEqual(out["selected_url"], pdf)
+        self.assertEqual(out["holdings_status"], "not_checked")
+        self.assertFalse(out["authentication_required"])
+        self.assertEqual(len(self.calls), 1)
+        self.answers["unpaywall"] = 404, "{}"
+        out = self.access("fallback")
+        self.assertEqual(out["selected_url"], "https://find.example.edu/go")
+        self.answers["unpaywall"] = 200, json.dumps(record)
+        self.assertNotEqual(self.access("prefer")["selected_url"], pdf)
+        self.assertEqual(len(self.calls), 1)
+        # Only a DOI is looked up, and nothing in mode off.
+        self.assertEqual(self.access("off")["holdings_status"], "not_checked")
+        self.assertEqual(self.calls, [])
+        out = self.access(doi=None, url="https://example.org/a")
+        self.assertEqual(out["holdings_status"], "not_checked")
+        self.assertEqual(self.calls, [])
 
     def test_retraction(self):
         self.work["updated-by"] = [

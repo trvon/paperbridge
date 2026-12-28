@@ -1,16 +1,17 @@
+#include <nlohmann/json.hpp>
 #include "fetch.hpp"
 #include "console.hpp"
+#include <CLI/CLI.hpp>
 #include <paperbridge/app/corpus.hpp>
+#include <paperbridge/app/platform.hpp>
 #include <paperbridge/app/research.hpp>
 
 #include <algorithm>
 #include <atomic>
-#include <csignal>
 #include <filesystem>
 #include <iostream>
 #include <sstream>
 #include <thread>
-#include <unistd.h>
 
 namespace paperbridge {
 namespace {
@@ -18,19 +19,13 @@ using Json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 
 std::atomic<bool> interrupted = false;
-static_assert(std::atomic<bool>::is_always_lock_free);
 
 // Turns the first Ctrl-C into a stop request, so that tabs and a started Chrome are closed. The
 // second one ends the program at once.
 class Interrupt {
 public:
     explicit Interrupt(std::stop_source& stop) {
-        struct sigaction action{};
-        action.sa_handler = [](int) { interrupted = true; };
-        action.sa_flags = static_cast<int>(SA_RESETHAND);
-        for (const int signal : {SIGINT, SIGTERM, SIGHUP})
-            sigaction(signal, &action, nullptr);
-        std::signal(SIGPIPE, SIG_IGN); // all() sees the failed write instead.
+        platform::catchInterrupt(interrupted);
         watcher_ = std::jthread([&stop](const std::stop_token& done) {
             while (!done.stop_requested() && !interrupted)
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -109,7 +104,7 @@ std::optional<int> Fetch::run(const LocalPolicy& policy, bool json) {
     if (std::error_code error; !run_.directory.empty()) {
         std::filesystem::create_directories(run_.directory, error);
         if (!std::filesystem::is_directory(run_.directory, error) ||
-            access(run_.directory.c_str(), W_OK) != 0)
+            !platform::writable(run_.directory))
             return console::report({"invalid_input", "Could not use the --out directory."}, json);
     }
     if (launch_)

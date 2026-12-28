@@ -6,9 +6,10 @@
 #include <algorithm>
 #include <cstdlib>
 #include <memory>
-#include <set>
 #include <string_view>
 #include <tuple>
+#include <unordered_set>
+#include <vector>
 
 namespace paperbridge {
 namespace {
@@ -23,6 +24,7 @@ std::string fold(const std::string& input) {
 
 std::string words(const std::string& folded) {
     std::string result;
+    result.reserve(folded.size());
     for (std::size_t pos = 0; pos < folded.size();) {
         utf8proc_int32_t scalar;
         const auto width =
@@ -89,25 +91,31 @@ std::expected<SearchPage, SearchError> searchCache(const SearchRequest& request,
     }
     const auto doi = doiKey(folded);
     const auto phrase = ' ' + query + ' ';
-    std::set<std::string> tokens;
+    std::vector<std::string> tokens;
     for (std::size_t start = 0; start < query.size();) {
         auto end = query.find(' ', start);
-        tokens.insert(' ' + query.substr(start, end - start) + ' ');
+        tokens.push_back(' ' + query.substr(start, end - start) + ' ');
         if (end == query.npos) {
             break;
         }
         start = end + 1;
     }
+    std::ranges::sort(tokens);
+    tokens.erase(std::ranges::unique(tokens).begin(), tokens.end());
 
-    std::set<std::string> ids;
+    std::unordered_set<std::string> ids;
+    ids.reserve(papers.size());
     std::vector<Candidate> candidates;
+    candidates.reserve(std::min<std::size_t>(papers.size(), 256));
     const Capability metadata[] = {{source, View::Metadata}};
+    std::string hit;
     for (auto& paper : papers) {
         if (request.stop.stop_requested())
             return std::unexpected(SearchError::Cancelled);
         if (request.expired())
             return std::unexpected(SearchError::Timeout);
-        const auto hit = (source == Source::Research ? "research:" : "paperseed:") + paper.id;
+        hit.assign(source == Source::Research ? "research:" : "paperseed:");
+        hit.append(paper.id);
         if (!planOpen({.hitId = hit, .paperId = {}}, metadata) || !ids.insert(paper.id).second) {
             return std::unexpected(SearchError::InvalidCatalog);
         }
@@ -154,7 +162,8 @@ std::expected<SearchPage, SearchError> searchCache(const SearchRequest& request,
 
     // Reconcile copies before consuming either the source budget or the page offset.
     SearchPage page;
-    std::set<std::string> seen;
+    std::unordered_set<std::string> seen;
+    seen.reserve(candidates.size());
     for (auto& candidate : candidates) {
         const auto& key = candidate.hit.paper.doi;
         if (!key.empty() && !seen.insert(key).second) {

@@ -131,3 +131,30 @@ Prefer also running full `cargo test` in CI when runtime is acceptable.
 - Some attachments may not have indexed full-text content
 - OCR quality is external to this project (depends on source PDFs / Zotero indexing)
 - Vox handoff is intentionally decoupled; playback lifecycle remains in Vox/client layer
+
+## YAMS Multi-Agent Coordination Protocol (CAS + TTL)
+
+**YAMS (`project=paperbridge`) is the shared coordination plane for multi-agent and swarm work.** Check YAMS before duplicating searches, audits, or experiments (`yams search "<query>" --metadata "project=paperbridge" --limit 10`; `yams list --latest-per-name --format json --show-metadata --metadata "project=paperbridge"`), and always hydrate selected hits with `yams cat --hash <hash>`.
+
+All swarm and parallel subagent workers MUST use these four race-free YAMS primitives:
+
+1. **Atomic Slice Leases (zero duplicate work):** Claim a slice before starting (`--if-not-exists --ttl 30m`). On `Conflict`, another agent holds an unexpired lease—pick an unclaimed slice:
+   ```bash
+   printf 'owner=%s slice=%s scope=%s\n' "$OWNER" "$SLICE" "$SCOPE" | yams add - \
+     --name "slice:paperbridge:$SLICE" --if-not-exists --ttl 30m --global --hash-only \
+     --metadata "project=paperbridge,task=$TASK,phase=start,owner=$OWNER,source=note,status=open"
+   ```
+2. **Optimistic CAS Coordination Board (`board/paperbridge-active`):** Read the current board head (`yams list --latest-per-name --format json --show-metadata --metadata "project=paperbridge"` + `yams cat --hash <head>`), merge updates, and write back atomically:
+   ```bash
+   printf '%s\n' "$UPDATED_BOARD" | yams add - \
+     --name "board/paperbridge-active" --expect-hash "${HEAD:-none}" --global --sync --hash-only \
+     --metadata "project=paperbridge,task=$TASK,phase=checkpoint,owner=$OWNER,source=note,status=open"
+   ```
+   On `Conflict`, re-read the new head, merge, and retry. Inspect deltas with `yams diff "board/paperbridge-active"`.
+3. **Verified Durable Findings & Non-Fixes:** Store audits, benchmarks, decisions, and ruled-out hypotheses in YAMS (`project=paperbridge,task=...,phase=checkpoint|complete,owner=...,source=research|evidence|decision|benchmark,status=open|corroborated|ruled_out`) and verify durability with `yams cat --hash <returned-hash>`.
+4. **Atomic Corroboration / Status Flip (stop pile-ons):** Enforce a 2-agent corroboration cap (1 discoverer + 1 corroborator):
+   ```bash
+   yams update --hash <finding-hash> --expect-meta status=open \
+     --metadata "status=corroborated" --metadata "corroborated_by=$OWNER"
+   ```
+5. **Single-Writer Isolation:** Parallel editing workers use isolated worktrees (`workspace:"share"` / `git worktree`), never run concurrent builds against the same build directory, and designate a single writer for canonical files and runtime profiling/benchmark runs.

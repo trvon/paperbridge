@@ -194,7 +194,7 @@ class Pdf(unittest.TestCase):
         self.assertFalse((self.root / "text").exists())
 
     def test_policy_and_integrity(self):
-        self.env["PAPERBRIDGE_PDFTOTEXT"] = "/missing"
+        self.env["PAPERBRIDGE_PDFTOTEXT"] = str(self.home / "missing")
         self.assertEqual(self.read()["error"], "pdf_extractor_unavailable")
         self.helper("echo ignored")
         original = self.pdf.read_bytes()

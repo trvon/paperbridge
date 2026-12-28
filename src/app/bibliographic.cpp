@@ -1,3 +1,4 @@
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <map>
 #include <paperbridge/app/providers.hpp>

@@ -1,9 +1,10 @@
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <future>
 #include <map>
 #include <set>
-#include <sstream>
 #include <tuple>
+#include <vector>
 #include <paperbridge/app/research.hpp>
 
 namespace paperbridge {
@@ -27,15 +28,65 @@ struct Candidate {
     }
 };
 
-std::set<std::string> tokens(const std::string& value) {
-    std::istringstream stream(value);
-    std::set<std::string> result;
-    for (std::string word; stream >> word;)
-        result.insert(word);
+std::vector<std::string_view> splitTerms(std::string_view value) {
+    std::vector<std::string_view> result;
+    std::size_t i = 0;
+    while (i < value.size()) {
+        while (i < value.size() && value[i] == ' ')
+            ++i;
+        const std::size_t start = i;
+        while (i < value.size() && value[i] != ' ')
+            ++i;
+        if (i > start)
+            result.push_back(value.substr(start, i - start));
+    }
+    std::ranges::sort(result);
+    result.erase(std::ranges::unique(result).begin(), result.end());
     return result;
 }
 
-void match(Candidate& row, const std::string& query, const std::set<std::string>& terms,
+bool containsWordPhrase(std::string_view title, std::string_view query) {
+    if (query.empty() || query.size() > title.size())
+        return false;
+    std::size_t pos = 0;
+    while ((pos = title.find(query, pos)) != title.npos) {
+        const bool leftOk = pos == 0 || title[pos - 1] == ' ';
+        const bool rightOk = pos + query.size() == title.size() || title[pos + query.size()] == ' ';
+        if (leftOk && rightOk)
+            return true;
+        ++pos;
+    }
+    return false;
+}
+
+std::size_t countSharedTerms(std::string_view title, const std::vector<std::string_view>& terms) {
+    if (terms.empty() || title.empty())
+        return 0;
+    std::vector<bool> matched(terms.size(), false);
+    std::size_t count = 0;
+    std::size_t i = 0;
+    while (i < title.size()) {
+        while (i < title.size() && title[i] == ' ')
+            ++i;
+        const std::size_t start = i;
+        while (i < title.size() && title[i] != ' ')
+            ++i;
+        if (i == start)
+            break;
+        const std::string_view word = title.substr(start, i - start);
+        const auto it = std::ranges::lower_bound(terms, word);
+        if (it != terms.end() && *it == word) {
+            const auto idx = static_cast<std::size_t>(it - terms.begin());
+            if (!matched[idx]) {
+                matched[idx] = true;
+                ++count;
+            }
+        }
+    }
+    return count;
+}
+
+void match(Candidate& row, std::string_view query, const std::vector<std::string_view>& terms,
            const std::string& doi, const std::string& arxiv, const std::string& isbn) {
     const auto title = normalizedTitle(row.hit.title);
     if (!arxiv.empty() && row.hit.arxiv == arxiv) {
@@ -53,16 +104,15 @@ void match(Candidate& row, const std::string& query, const std::set<std::string>
     } else if (title == query) {
         row.kind = "exact_title";
         row.score = 0.95F;
-    } else if ((" " + title + " ").contains(" " + query + " ") && terms.size() > 1) {
+    } else if (terms.size() > 1 && containsWordPhrase(title, query)) {
         row.kind = "phrase";
         row.score = 0.8F;
         row.tightness = title.size();
     } else {
-        auto words = tokens(title);
-        auto count =
-            std::ranges::count_if(terms, [&](const auto& term) { return words.contains(term); });
+        const auto count = countSharedTerms(title, terms);
         row.kind = count ? "tokens" : "weak";
-        row.score = count ? 0.2 + 0.3 * count / terms.size() : 0.2F;
+        row.score = count ? 0.2 + 0.3 * static_cast<double>(count) / static_cast<double>(terms.size())
+                          : 0.2F;
     }
 }
 
@@ -155,6 +205,9 @@ Json project(Candidate& candidate, SearchDetail detail) {
     result["match"] = matchInfo(candidate.kind, candidate.score);
     if (!hit.venue.empty())
         result["venue"] = hit.venue;
+    // A compact page loses this at the end. See finishPage.
+    if (hit.openPdf && !hit.pdf.empty())
+        result["oa_pdf_url"] = hit.pdf;
     if (!detail.full)
         return result;
     if (!hit.workType.empty())
@@ -169,8 +222,6 @@ Json project(Candidate& candidate, SearchDetail detail) {
         result["url"] = hit.url;
     if (!hit.pdf.empty())
         result["pdf_url"] = hit.pdf;
-    if (hit.openPdf && !hit.pdf.empty())
-        result["oa_pdf_url"] = hit.pdf;
     if (hit.citations)
         result["citation_count"] = *hit.citations;
     if (hit.relevance)
@@ -194,7 +245,7 @@ Outcome<Json> externalSearch(const SearchRequest& request, std::vector<Provider>
     std::ranges::sort(sources);
     if (std::ranges::adjacent_find(sources) != sources.end())
         return std::unexpected(Failure{"invalid_input", "Specify each provider once."});
-    const auto terms = tokens(query);
+    const auto terms = splitTerms(query);
     const auto doi = normalizedDoi(request.query);
     const auto arxiv = arxivId(request.query);
     const auto isbn = canonicalIsbn(request.query);

@@ -1,0 +1,66 @@
+name: Release Please
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  actions: write
+  contents: write
+  pull-requests: write
+
+jobs:
+  release-please:
+    runs-on: ubuntu-24.04
+    outputs:
+      release_created: ${{ steps.rp.outputs.release_created }}
+      tag_name: ${{ steps.rp.outputs.tag_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Align manifest with latest published stable release
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          manifest_version="$(sed -n 's/^[[:space:]]*"\."[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' .release-please-manifest.json | head -n 1)"
+          if [ -z "${manifest_version}" ]; then
+            echo "ERROR: Could not read current version from .release-please-manifest.json" >&2
+            exit 1
+          fi
+          latest_tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq 'first(.[] | select((.draft | not) and (.prerelease | not) and (.tag_name | startswith("v"))) | .tag_name) // ""')"
+          if [ -z "${latest_tag}" ]; then
+            echo "No published stable release found; leaving manifest at ${manifest_version}."
+            exit 0
+          fi
+          latest_version="${latest_tag#v}"
+          highest_version="$(printf '%s\n%s\n' "${manifest_version}" "${latest_version}" | sort -V | tail -n 1)"
+          if [ "${highest_version}" != "${latest_version}" ] || [ "${manifest_version}" = "${latest_version}" ]; then
+            echo "Manifest current (manifest=${manifest_version}, latest_published=${latest_version})."
+            exit 0
+          fi
+          printf '{\n  ".": "%s"\n}\n' "${latest_version}" > .release-please-manifest.json
+
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        id: rp
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+      - name: Ensure Release workflow runs for created tag
+        if: steps.rp.outputs.release_created == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ steps.rp.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TAG_NAME:-}" ]; then
+            echo "ERROR: release-please reported release_created=true but tag_name is empty" >&2
+            exit 1
+          fi
+          echo "Dispatching Release workflow for ${TAG_NAME}."
+          gh workflow run "release.yml" --repo "${GITHUB_REPOSITORY}" --ref "${TAG_NAME}" -f tag="${TAG_NAME}"

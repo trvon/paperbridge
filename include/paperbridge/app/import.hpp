@@ -41,6 +41,9 @@ struct Imported {
 // Removes one record, its files and its share manifest. Returns its "paper" object.
 [[nodiscard]] Outcome<nlohmann::ordered_json> removePaper(const std::filesystem::path& root,
                                                           const std::string& id);
+// Notes in the record that YAMS has the paper under this hash.
+[[nodiscard]] Outcome<void> noteYamsHash(const std::filesystem::path& root, const std::string& id,
+                                         const std::string& hash, const std::stop_token& stop);
 // Checks that the license allows redistribution and, if save is set, writes seeds/ID.json.
 [[nodiscard]] Outcome<nlohmann::ordered_json> sharePaper(const std::filesystem::path& root,
                                                          const std::string& id, bool save);

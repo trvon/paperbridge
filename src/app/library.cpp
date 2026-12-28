@@ -1,3 +1,4 @@
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <charconv>
 #include <condition_variable>
@@ -7,6 +8,7 @@
 #include <optional>
 #include <random>
 #include "transfer.hpp"
+#include <paperbridge/app/grobid.hpp>
 #include <paperbridge/app/identity.hpp>
 #include <paperbridge/app/library.hpp>
 #include <paperbridge/app/pdf.hpp>
@@ -20,12 +22,27 @@ using Clock = std::chrono::steady_clock;
 constexpr Failure unavailable{"library_unavailable", "Check library access and retry."};
 constexpr Failure malformed{"invalid_response", "Expected a Zotero v3 response."};
 
+struct LibraryBody {
+    std::string& data;
+    CURL* handle = nullptr;
+    bool reserved = false;
+};
+
 template <size_t cap>
 size_t receive(char* bytes, size_t size, size_t count, void* target) noexcept {
-    auto& body = *static_cast<std::string*>(target);
+    auto& state = *static_cast<LibraryBody*>(target);
+    auto& body = state.data;
     if (size != 1 || count > cap - body.size())
         return 0;
     try {
+        if (!state.reserved && state.handle) {
+            state.reserved = true;
+            curl_off_t cl = -1;
+            if (curl_easy_getinfo(state.handle, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &cl) ==
+                    CURLE_OK &&
+                cl > 0)
+                body.reserve(std::min<std::size_t>(static_cast<std::size_t>(cl), cap));
+        }
         body.append(bytes, count);
         return count;
     } catch (...) {
@@ -84,6 +101,7 @@ Outcome<long> perform(CURL* handle, const std::string& url, curl_slist* headers,
     auto ms = std::chrono::ceil<std::chrono::milliseconds>(budget.deadline - Clock::now()).count();
     if (ms <= 0)
         return std::unexpected(kTimeout);
+    LibraryBody sink{body, handle, false};
     if (curl_easy_setopt(handle, CURLOPT_URL, url.c_str()) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_PROXY, "") != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 0L) != CURLE_OK ||
@@ -92,9 +110,9 @@ Outcome<long> perform(CURL* handle, const std::string& url, curl_slist* headers,
         curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION,
                          url.ends_with("/file") ? receive<64 * 1024 * 1024>
                                                 : receive<4 * 1024 * 1024>) != CURLE_OK ||
-        curl_easy_setopt(handle, CURLOPT_WRITEDATA, &body) != CURLE_OK)
+        curl_easy_setopt(handle, CURLOPT_WRITEDATA, &sink) != CURLE_OK)
         return std::unexpected(unavailable);
-    auto status = route.send(handle, budget.stop, budget.deadline, cooldown);
+    auto status = route.send(handle, budget.stop, budget.deadline, cooldown, url);
     if (budget.stop.stop_requested())
         return std::unexpected(kCancelled);
     if (status == CURLE_OPERATION_TIMEDOUT || Clock::now() >= budget.deadline)
@@ -389,6 +407,33 @@ Outcome<Json> readAttachment(const LibraryPolicy& policy, const LibraryKey& atta
                              const Json& item, Json result, const OpenRequest& request,
                              LibraryBudget budget, bool indexedOnly) {
     const auto path = "/items/" + attachment.value;
+    OpenRequest reading = request;
+    ParsedPaper parsed;
+    if (const auto grobid = resolveGrobidPolicy(); request.structure && grobid.on()) {
+        // Keep some time for the indexed text, in case the service does not answer.
+        auto part = budget;
+        const auto remaining = std::max(Clock::duration::zero(), budget.deadline - Clock::now());
+        part.deadline -= std::min<Clock::duration>(remaining / 4, 5s);
+        auto bytes = fetch(policy, path + "/file", {}, part);
+        auto tree = bytes ? parsePaper(grobid, *bytes, budget.stop, part.deadline)
+                          : Outcome<ParsedPaper>(std::unexpected(bytes.error()));
+        if (budget.stop.stop_requested())
+            return std::unexpected(kCancelled);
+        if (tree) {
+            parsed = std::move(*tree);
+            reading.parsed = &parsed;
+        } else
+            reading.parserProblem = tree.error().reason;
+        if (tree && !request.retainText && !request.chunks && !request.toc) {
+            result["content_provenance"] = {{"origin", "zotero_pdf_text"},
+                                            {"retrieval", "zotero_backend"}};
+            const std::string title = item.value("title", ""), doi = item.value("doi", ""),
+                              key = result.at("resolved").value("item_key", attachment.value);
+            auto added = addStructure(
+                result, {key, attachment.value, title, doi, "zotero_pdf_text", &item}, {}, reading);
+            return added ? Outcome<Json>(std::move(result)) : std::unexpected(added.error());
+        }
+    }
     auto row = get(policy, path + "/fulltext", {}, budget);
     if (!row && (indexedOnly || std::string_view(row.error().code) != "not_found"))
         return std::unexpected(row.error());
@@ -409,7 +454,7 @@ Outcome<Json> readAttachment(const LibraryPolicy& policy, const LibraryKey& atta
                                     {"retrieval", "zotero_backend"}};
     OpenPlan plan{Source::Zotero, attachment.value, View::Fulltext, request.maxChars,
                   request.offset};
-    auto output = withTextPage(std::move(result), content, plan, request, item.value("title", ""),
+    auto output = withTextPage(std::move(result), content, plan, reading, item.value("title", ""),
                                item.value("doi", ""), &item);
     if (!output)
         return std::unexpected(output.error());
@@ -630,12 +675,9 @@ bool libraryKey(std::string_view value) {
 }
 
 Outcome<void> checkWriteAccess() {
-    const auto policy = resolveLibraryPolicy();
+    const auto policy = resolveLibraryPolicy(LibraryUse::Change);
     if (!policy)
         return std::unexpected(Failure{"library_disabled", policy.error()});
-    if (policy->mode == "hybrid")
-        return std::unexpected(
-            Failure{"writes_unsupported", "Set backend_mode to cloud to change the library."});
     if (!policy->cloud)
         return std::unexpected(
             Failure{"read_only_backend", "The local backend does not accept changes."});
@@ -730,7 +772,7 @@ Outcome<std::string> dispatch(const LibraryPolicy& policy, const LibraryWrite& w
 Outcome<Json> executeWrite(const LibraryWrite& write, LibraryBudget budget) {
     if (auto allowed = checkWriteAccess(); !allowed)
         return std::unexpected(allowed.error());
-    const auto policy = resolveLibraryPolicy();
+    const auto policy = resolveLibraryPolicy(LibraryUse::Change);
     if (!policy)
         return std::unexpected(Failure{"library_disabled", policy.error()});
     bindSession(budget.session, *policy);
@@ -784,7 +826,12 @@ Outcome<Json> executeWrite(const LibraryWrite& write, LibraryBudget budget) {
 } // namespace
 
 Outcome<Json> writeLibrary(const LibraryWrite& write, LibraryBudget budget) try {
-    return executeWrite(write, budget);
+    auto result = executeWrite(write, budget);
+    if (!result && result.error().code == std::string_view("version_conflict") &&
+        budget.session.mode == "hybrid")
+        result.error().reason = "The cloud library has another version than this computer. Let "
+                                "Zotero sync, then read the object again.";
+    return result;
 } catch (const Json::exception&) {
     return std::unexpected(malformed); // Only the read before a collection update gets here.
 } catch (Failure error) {

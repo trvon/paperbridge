@@ -1,5 +1,5 @@
 #pragma once
-#include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
 #include <string>
 #include <paperbridge/app/library.hpp>
 #include <paperbridge/app/providers.hpp>

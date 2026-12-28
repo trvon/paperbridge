@@ -18,9 +18,14 @@ BINARY = Path(__file__).resolve().parents[2] / "target/cpp-debug/paperbridge-cpp
 if __name__ == "__main__" and len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
     BINARY = Path(sys.argv.pop(1)).resolve()
 
-HELD = """import fcntl, os, sys
-fd = os.open(sys.argv[1], os.O_RDONLY)
-fcntl.flock(fd, fcntl.LOCK_EX)
+HELD = """import os, sys
+if os.name == "posix":
+    import fcntl
+    fcntl.flock(os.open(sys.argv[1], os.O_RDONLY), fcntl.LOCK_EX)
+else:
+    import msvcrt
+    lock = os.open(os.path.join(sys.argv[1], ".paperbridge.lock"), os.O_RDWR | os.O_CREAT)
+    msvcrt.locking(lock, msvcrt.LK_LOCK, 1)
 print("held", flush=True)
 sys.stdin.read()
 """
@@ -30,7 +35,7 @@ def tree(root):
     return {
         str(path.relative_to(root)): path.read_bytes()
         for path in sorted(root.rglob("*"))
-        if path.is_file()
+        if path.is_file() and path.name != ".paperbridge.lock"
     }
 
 
@@ -136,7 +141,7 @@ class Imports(Corpus):
         after = tree(self.root)
         changed = {name for name in before if before[name] != after[name]}
         self.assertEqual(changed, {"corpus.json", "paperbridge-fts.sqlite3"})
-        added = {name.split("/")[0] for name in after.keys() - before.keys()}
+        added = {Path(name).parts[0] for name in after.keys() - before.keys()}
         self.assertEqual(added, {"files", "text"})
 
     def test_reimport_keeps_metadata(self):
@@ -161,7 +166,8 @@ class Imports(Corpus):
         self.assertEqual(again, {**extra, **again})
         self.assertEqual((again["title"], again["license"]), ("Kept", "cc-by"))
         self.assertEqual(json.loads(manifest.read_text()), data)
-        self.assertEqual(manifest.stat().st_mode & 0o777, 0o640)
+        if os.name == "posix":
+            self.assertEqual(manifest.stat().st_mode & 0o777, 0o640)
         self.assertIn('"z": 1,\n', manifest.read_text().split('"other"')[1])
         moved = self.add(source, "--title", "New")["metadata"]
         self.assertEqual((moved["title"], moved["license"]), ("New", "cc-by"))
@@ -196,7 +202,7 @@ class Imports(Corpus):
 
     def test_pdf_text(self):
         source = self.file("r.pdf", fixture.river_pdf())
-        self.env["PAPERBRIDGE_PDFTOTEXT"] = "/missing"
+        self.env["PAPERBRIDGE_PDFTOTEXT"] = str(self.home / "missing")
         error = self.add(source, code=1)
         self.assertEqual(error["error"], "pdf_extractor_unavailable")
         self.assertIn("--no-fulltext", error["reason"])

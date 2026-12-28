@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -41,6 +42,12 @@ struct Plan {
 // EZproxy's answer for a host that the library did not configure, at its login address.
 [[nodiscard]] bool refusedByGateway(const Page& page, const std::vector<std::string>& gateways);
 [[nodiscard]] std::vector<std::string> menuLinks(const Page& page);
+struct Holding {
+    std::string provider, url;
+};
+// Where a link resolver's answer offers the full text, best first. Empty if it says that there is
+// none, nothing if the answer is not understood.
+[[nodiscard]] std::optional<std::vector<Holding>> holdings(const Page& page);
 // Empty for a complete PDF, else what is wrong with it.
 [[nodiscard]] std::string pdfProblem(std::string_view bytes);
 

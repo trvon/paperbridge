@@ -524,18 +524,11 @@ Intentional differences:
 - Braces in a gateway URL stay literal. Rust percent-encodes them. Neither
   expands a `{url}` template.
 
-Missing, not intentional:
+The parts that were missing here came later: [stored citations](cpp-citations.md),
+holdings, the open-access copy and [paper fetch](cpp-fetch.md). DOIs still go
+through `https://doi.org/` instead of the publisher page.
 
-- Citations have no store: no cached lists, resumable cursors, version
-  links, merges or shared daily budget.
-- Access checks no holdings, looks up no open-access copy and routes DOIs
-  through `https://doi.org/` instead of the publisher page.
-- `fetch_paper` came later: see [paper fetch](cpp-fetch.md).
-
-Rust reads OpenAlex and Semantic Scholar only at fixed public addresses.
-Successful citation calls were therefore checked against the schema and
-`tests/citations.rs` expectations, not a Rust replay. Rust accepts only
-HTTPS resolvers, so resolver replies were not replayed either.
+Rust accepts only HTTPS resolvers, so resolver replies were not replayed.
 
 Eleven probes are new. In full mode nine match; `access_doi` and
 `access_login` differ as listed. Rust controls pass 107/107. C++ matches
@@ -578,7 +571,7 @@ Other intentional differences, tested in `tests/cpp/writes.py`:
 - Upstream error bodies are not returned.
 - A lost or unusable reply is `write_unknown` and never retryable.
 
-Missing: writes in `hybrid` mode, which Rust sends to the cloud.
+Writes in `hybrid` mode came later. They go to the cloud, as in Rust.
 
 ## Gate status
 
@@ -588,8 +581,13 @@ No cutover.
 | Gate | State | Open |
 | --- | --- | --- |
 | Core tools | All 6 implemented; 102/114 calls match | Accept the differences below |
-| Full tools | All 25 implemented; 115/138 calls match | Successful `fetch_paper` calls compared with fixtures only, citation store, holdings and open-access lookup, hybrid writes |
-| Migration | MCP rollback and [corpus import](cpp-import.md) pass | 13 of 49 Rust commands and some options ([C++ CLI](cpp-cli.md)), `npm install` and other install paths, upgrade and release |
+| Full tools | All 25 implemented; 115/138 calls match | Successful `fetch_paper` calls and holdings compared with fixtures only. GROBID, live YAMS research and automatic storing are built and tested with stand-ins; the parity calls do not cover them |
+| Migration | MCP rollback and [corpus import](cpp-import.md) pass | `npm install` and other install paths, upgrade and release |
+
+Papers of the probes are short. On a 15-page paper both versions refuse the whole tree over
+64 KiB and name an `open_paper` call instead (`paper_id` in C++, `item_key` in Rust). Until
+2026-12-24 C++ already refused 32,000 characters, also for `prepare_paper_for_skill`, which made
+that tool useless for most papers. `test_document_budget` covers it now.
 
 All 12 core differences:
 
@@ -608,7 +606,7 @@ writes, listed above, and:
 | Probe | Cause |
 | --- | --- |
 | `indexed_missing` | C++ returns `not_found` without the upstream body |
-| `skill_library`, `tree_library` | C++ labels the source `zotero_fulltext`; Rust reports GROBID as unavailable |
+| `skill_library`, `tree_library` | GROBID is off in C++ and unreachable in Rust, so C++ labels the source `zotero_fulltext` and Rust `grobid_unavailable` |
 
 ### `fetch_paper`
 
@@ -687,3 +685,21 @@ Add isolated behavioral probes as each dependency becomes available. Keep
 writes and acquisition out of the default comparison. Use disposable mock
 services to verify authorization and refusal. Record intentional differences
 such as offline defaults separately; do not silently ignore them in the checker.
+
+## Saved Rust answers
+
+`tests/fixtures/rust-2.5.0/mcp.json.gz` has the unchanged answers of Rust 2.5.0 to all
+probes, and the corpus they are about. Only the disposable folder and the loopback
+address are replaced by names. This needs no Rust program:
+
+```sh
+python3 -B scripts/dev/mcp_parity.py --writes tests/fixtures/rust-2.5.0/mcp.json.gz "$cpp" \
+  --expect tests/fixtures/rust-2.5.0/mcp-verdicts.json
+```
+
+Checked on 2026-12-24: Rust matches its saved answers (114/114, 138/138), C++ gets the same
+verdicts from them as from the live program, and one altered answer fails the check.
+
+`import_parity.py`, `mcp_rollback.py` and `compare_open.py` still need a Rust program,
+because they let it read what C++ wrote. Version 2.5.0 was never published. Build it
+from commit `91c393d` with `cargo build --release --locked`.

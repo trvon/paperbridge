@@ -1,3 +1,4 @@
+#include <paperbridge/app/platform.hpp>
 #include <paperbridge/app/policy.hpp>
 #include <paperbridge/app/settings.hpp>
 
@@ -15,14 +16,6 @@ fs::path environmentPath(const char* name) {
     return value ? fs::path(value) : fs::path{};
 }
 
-fs::path baseDirectory(const char* variable, const char* fallback) {
-    auto base = environmentPath(variable);
-    if (base.is_absolute()) {
-        return base;
-    }
-    auto home = environmentPath("HOME");
-    return home.is_absolute() ? home / fallback : fs::path{};
-}
 } // namespace
 
 std::expected<std::string, const char*> providerCredential(std::string field, bool fixture) {
@@ -64,10 +57,10 @@ std::string pdfExtractor() {
         path = value;
     else if (const auto settings = readConfig())
         path = (*settings)["pdftotext"].value_or(std::string{});
-    return path.starts_with('/') ? path : std::string{};
+    return fs::path(path).is_absolute() ? path : std::string{};
 }
 
-std::expected<LibraryPolicy, const char*> resolveLibraryPolicy() {
+std::expected<LibraryPolicy, const char*> resolveLibraryPolicy(LibraryUse use) {
     if (!permitted(Permission::Library))
         return std::unexpected("Set allow_zotero = true in config.toml to read the library.");
     auto cfg = readConfig();
@@ -86,6 +79,7 @@ std::expected<LibraryPolicy, const char*> resolveLibraryPolicy() {
     bool group = type == "group";
     if ((!cloud && mode != "local" && mode != "hybrid") || (type != "user" && !(cloud && group)))
         return std::unexpected("Select a user library or a cloud group.");
+    cloud = cloud || (mode == "hybrid" && use == LibraryUse::Change);
     const auto* field = group ? "group_id" : "user_id";
     auto id = std::to_string((*cfg)[field].value_or<int64_t>(cloud ? -1 : 0));
     if (auto* overrideId = std::getenv(group ? "PAPERBRIDGE_GROUP_ID" : "PAPERBRIDGE_USER_ID"))
@@ -181,17 +175,13 @@ std::expected<GrimmoryPolicy, const char*> resolveGrimmoryPolicy() {
 }
 
 fs::path browserProfile() {
-    const auto base = baseDirectory("XDG_DATA_HOME", ".local/share");
+    const auto base = platform::dataBase();
     auto profile = base.empty() ? fs::path{} : base / "paperbridge/chrome-profile";
-#ifdef __APPLE__
-    // Where earlier versions keep it on macOS.
     std::error_code error;
-    if (environmentPath("XDG_DATA_HOME").empty() && !fs::exists(profile, error))
-        if (auto old =
-                environmentPath("HOME") / "Library/Application Support/paperbridge/chrome-profile";
-            fs::exists(old, error))
+    if (const auto earlier = platform::earlierBase();
+        !earlier.empty() && environmentPath("XDG_DATA_HOME").empty() && !fs::exists(profile, error))
+        if (auto old = earlier / "paperbridge/chrome-profile"; fs::exists(old, error))
             return old;
-#endif
     return profile;
 }
 
@@ -214,7 +204,7 @@ std::expected<LocalPolicy, const char*> resolveLocalPolicy(const fs::path& overr
         }
         return LocalPolicy{*path};
     }
-    auto base = baseDirectory("XDG_DATA_HOME", ".local/share");
+    const auto base = platform::dataBase();
     if (base.empty()) {
         return std::unexpected("Set XDG_DATA_HOME or use --corpus DIR.");
     }

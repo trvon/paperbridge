@@ -51,8 +51,9 @@ Corpus precedence, highest first:
 Explicit CLI and environment paths bypass TOML. This candidate uses XDG
 paths even on macOS. Set `PAPERBRIDGE_CONFIG` for other config locations.
 Zotero credentials and automatic download settings are not needed or used.
-Only `papers open --audit-jsonl FILE.jsonl` records successful reads. Each
-line contains operation, source and view, not identifiers or text. Use a
+`papers open --audit-jsonl FILE.jsonl` records successful reads. Each
+line contains operation, source and view, not identifiers or text.
+`papers search --audit-jsonl` records the query and its hits. Use a
 dedicated file in a trusted directory. Audit is off by default.
 
 Both build types passed the seven core cases and five offline policy tests,

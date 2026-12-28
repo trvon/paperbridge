@@ -1,3 +1,4 @@
+#include <paperbridge/app/address.hpp>
 #include <paperbridge/app/discovery.hpp>
 #include <paperbridge/app/document.hpp>
 #include <paperbridge/app/open.hpp>
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 using namespace paperbridge;
@@ -14,6 +16,36 @@ using namespace paperbridge;
 constexpr Capability kCache[] = {{Source::Paperseed, View::Metadata},
                                  {Source::Paperseed, View::Fulltext}};
 constexpr std::string_view kId = "64cb51ec4e8d";
+
+TEST_CASE("Only public addresses may serve a PDF") {
+    using Bytes = std::vector<unsigned char>;
+    for (const auto& v4 : {Bytes{8, 8, 8, 8}, Bytes{100, 63, 0, 1}, Bytes{172, 32, 0, 1},
+                           Bytes{192, 0, 66, 1}, Bytes{223, 255, 255, 1}})
+        CHECK(publicAddress(v4));
+    for (const auto& v4 :
+         {Bytes{0, 0, 0, 0}, Bytes{10, 1, 1, 1}, Bytes{127, 0, 0, 1}, Bytes{100, 64, 0, 1},
+          Bytes{169, 254, 169, 254}, Bytes{172, 16, 0, 1}, Bytes{172, 31, 0, 1},
+          Bytes{192, 168, 1, 1}, Bytes{192, 0, 0, 1}, Bytes{198, 19, 0, 1}, Bytes{224, 0, 0, 1},
+          Bytes{255, 255, 255, 255}, Bytes{8, 8, 8}, Bytes{}})
+        CHECK_FALSE(publicAddress(v4));
+    auto v6 = [](std::initializer_list<unsigned char> start) {
+        Bytes bytes(start);
+        bytes.resize(16);
+        return bytes;
+    };
+    CHECK(publicAddress(v6({0x26, 0x06, 0x47, 0x00})));
+    CHECK(publicAddress(v6({0x20, 0x01, 0x48, 0x60})));
+    // Loopback, mapped, private, link-local, 6to4, Teredo and multicast.
+    auto loopback = v6({});
+    loopback.back() = 1;
+    CHECK_FALSE(publicAddress(loopback));
+    auto mapped = v6({});
+    mapped[10] = mapped[11] = 0xff, mapped[12] = 8;
+    CHECK_FALSE(publicAddress(mapped));
+    for (const auto& start : {v6({0xfd}), v6({0xfe, 0x80}), v6({0x20, 0x02, 10, 0}),
+                              v6({0x20, 0x01, 0, 0}), v6({0xff, 0x02})})
+        CHECK_FALSE(publicAddress(start));
+}
 
 TEST_CASE("Structure selectors and section extraction are bounded") {
     auto selection = parseSelector("sections[12].text");

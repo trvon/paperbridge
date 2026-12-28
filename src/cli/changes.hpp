@@ -1,8 +1,12 @@
 #pragma once
 #include <nlohmann/json.hpp>
 #include <string>
+#include <vector>
 #include "mcp.hpp"
-#include <CLI/CLI.hpp>
+
+namespace CLI {
+class App;
+}
 
 namespace paperbridge {
 // The item and collection commands, which change a cloud Zotero library.

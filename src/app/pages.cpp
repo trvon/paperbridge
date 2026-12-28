@@ -1,7 +1,9 @@
 #include "pages.hpp"
 #include <algorithm>
+#include <array>
 #include <map>
 #include <memory>
+#include <pugixml.hpp>
 #include <curl/curl.h>
 #include <paperbridge/app/providers.hpp>
 
@@ -318,10 +320,15 @@ bool previewOnly(const Page& page) {
     return page.html.contains(R"("Access Type":"no-access")");
 }
 
-std::vector<std::string> menuLinks(const Page& page) {
-    std::vector<std::string> ranked[3];
-    const auto all = tags(page.html);
-    for (const auto& tag : all) {
+namespace {
+struct MenuLink {
+    std::string text, url;
+    int rank; // 0 full text, 1 article, 2 journal
+};
+
+std::vector<MenuLink> menu(const Page& page) {
+    std::vector<MenuLink> result;
+    for (const auto& tag : tags(page.html)) {
         if (tag.name != "a")
             continue;
         const auto close = page.html.find("</a", tag.end);
@@ -335,21 +342,109 @@ std::vector<std::string> menuLinks(const Page& page) {
             else if (!inside)
                 text += space.contains(c) ? ' ' : c;
         }
-        text = lower(text);
-        const auto link = resolve(page.url, field(tag, "href"));
-        const int rank = text.contains("full text") || text.contains("full-text") ? 0
-                         : text.contains("article")                               ? 1
-                         : text.contains("journal")                               ? 2
+        const auto name = lower(text);
+        const int rank = name.contains("full text") || name.contains("full-text") ? 0
+                         : name.contains("article")                               ? 1
+                         : name.contains("journal")                               ? 2
                                                                                   : -1;
-        if (rank >= 0 && !link.empty())
-            ranked[rank].push_back(link);
+        if (auto link = resolve(page.url, field(tag, "href")); rank >= 0 && !link.empty())
+            result.push_back({std::move(text), std::move(link), rank});
     }
-    std::vector<std::string> result;
-    for (const auto& links : ranked)
-        for (const auto& link : links)
-            if (result.size() < 3 && !std::ranges::contains(result, link))
-                result.push_back(link);
+    std::ranges::stable_sort(result, {}, &MenuLink::rank);
     return result;
+}
+
+// One line of at most 80 characters.
+std::string label(const std::string& text) {
+    std::string result;
+    for (std::size_t at = 0, count = 0; at < text.size(); ++at) {
+        const char c = text[at];
+        if (c == ' ' && (result.empty() || result.back() == ' '))
+            continue;
+        if ((static_cast<unsigned char>(c) & 0xc0) != 0x80 && ++count > 80)
+            break;
+        result += c;
+    }
+    while (result.ends_with(' '))
+        result.pop_back();
+    return result;
+}
+
+// The XML answers of Alma (context_service) and SFX (target).
+void xmlHoldings(const pugi::xml_node& parent, const std::string& base, bool& known,
+                 std::vector<Holding>& found, int depth = 0) {
+    if (depth >= 64)
+        return;
+    for (const auto& node : parent.children()) {
+        const std::string_view name = node.name();
+        const bool alma = name == "context_service", sfx = name == "target";
+        known = known || alma || sfx || name == "context_services" || name == "targets";
+        if (!alma && !sfx) {
+            xmlHoldings(node, base, known, found, depth + 1);
+            continue;
+        }
+        const std::string_view type =
+            alma ? node.attribute("service_type").value() : node.child_value("service_type");
+        std::string provider = node.child_value("target_public_name");
+        bool hidden = false;
+        for (const auto& key : node.child("keys").children("key")) {
+            const std::string_view id = key.attribute("id").value();
+            if (id == "package_public_name" || (id == "interface_name" && provider.empty()))
+                provider = key.child_value();
+            hidden = hidden || (id == "Filtered" && std::string_view(key.child_value()) == "true");
+        }
+        auto link = resolve(base, node.child_value(alma ? "resolution_url" : "target_url"));
+        if (!hidden && !link.empty() && (type == "getFullTxt" || type == "getOpenAccessFullText"))
+            found.push_back({label(provider), std::move(link)});
+    }
+}
+} // namespace
+
+std::vector<std::string> menuLinks(const Page& page) {
+    std::vector<std::string> result;
+    for (const auto& link : menu(page))
+        if (result.size() < 3 && !std::ranges::contains(result, link.url))
+            result.push_back(link.url);
+    return result;
+}
+
+std::optional<std::vector<Holding>> holdings(const Page& page) {
+    constexpr std::size_t most = 10;
+    std::vector<Holding> all, found;
+    bool known = false;
+    pugi::xml_document xml;
+    if (page.html.find("<uresolver_content") != page.html.npos ||
+        page.html.find("<ctx_obj") != page.html.npos) {
+        if (!xml.load_buffer(page.html.data(), page.html.size(), pugi::parse_default))
+            return std::nullopt;
+        xmlHoldings(xml, page.url, known, all);
+    } else {
+        const auto text = lower(page.html);
+        const bool none = std::ranges::any_of(
+            std::array{"no full text", "no full-text", "full text is not available",
+                       "full text not available", "no online access", "not available online"},
+            [&](const char* phrase) { return text.contains(phrase); });
+        for (auto& link : menu(page)) {
+            const auto name = lower(link.text);
+            // A menu also offers to order a copy, to report a problem and to cite.
+            const bool service = std::ranges::any_of(
+                std::array{"request", "interlibrary", "document delivery", "report a", "cite this",
+                           "citation", "search for", "no full", "about "},
+                [&](const char* word) { return name.contains(word); });
+            if (!service && !(none && link.rank > 0))
+                all.push_back({label(link.text), std::move(link.url)});
+        }
+        known = none;
+    }
+    for (auto& holding : all)
+        if (found.size() < most && !std::ranges::contains(found, holding.url, &Holding::url)) {
+            if (holding.provider.empty())
+                holding.provider = parse(holding.url).host;
+            found.push_back(std::move(holding));
+        }
+    if (found.empty() && !known)
+        return std::nullopt;
+    return found;
 }
 
 std::string pdfProblem(std::string_view bytes) {

@@ -1,7 +1,10 @@
 #pragma once
 #include <optional>
 #include <string>
-#include <CLI/CLI.hpp>
+
+namespace CLI {
+class App;
+}
 
 namespace paperbridge {
 // The config commands, which read and change config.toml.

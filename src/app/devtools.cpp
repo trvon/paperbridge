@@ -1,18 +1,13 @@
+#include <nlohmann/json.hpp>
 #include "devtools.hpp"
 #include <algorithm>
 #include <array>
-#include <cerrno>
 #include <charconv>
 #include <cstdint>
-#include <fcntl.h>
 #include <memory>
-#include <netdb.h>
-#include <poll.h>
 #include <random>
-#include <unistd.h>
 #include <utility>
 #include <curl/curl.h>
-#include <sys/socket.h>
 
 namespace paperbridge {
 namespace {
@@ -57,10 +52,16 @@ Outcome<BrowserAddress> discover(const BrowserAddress& address, std::stop_token 
     const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count();
     if (left <= 0)
         return std::unexpected(kTimeout);
+    auto stopCheck = +[](void* data, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+        return static_cast<const std::stop_token*>(data)->stop_requested() ? 1 : 0;
+    };
     auto* handle = client.get();
     if (!handle || curl_easy_setopt(handle, CURLOPT_URL, url.c_str()) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_PROXY, "") != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L) != CURLE_OK ||
+        curl_easy_setopt(handle, CURLOPT_NOPROGRESS, 0L) != CURLE_OK ||
+        curl_easy_setopt(handle, CURLOPT_XFERINFOFUNCTION, stopCheck) != CURLE_OK ||
+        curl_easy_setopt(handle, CURLOPT_XFERINFODATA, &stop) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, std::min<long>(left, 5000)) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, collect) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_WRITEDATA, &body) != CURLE_OK)
@@ -130,12 +131,8 @@ Outcome<BrowserAddress> browserAddress(const std::string& text) {
     return result;
 }
 
-DevTools::~DevTools() {
-    if (fd_ >= 0)
-        close(fd_);
-}
-
-Outcome<void> DevTools::ready(short event, std::stop_token stop, Time deadline) const {
+Outcome<void> DevTools::ready(platform::Socket::Event event, std::stop_token stop,
+                              Time deadline) const {
     for (;;) {
         if (stop.stop_requested())
             return std::unexpected(kCancelled);
@@ -143,29 +140,24 @@ Outcome<void> DevTools::ready(short event, std::stop_token stop, Time deadline) 
             std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count();
         if (left <= 0)
             return std::unexpected(kTimeout);
-        pollfd wait{fd_, event, 0};
-        const auto count = poll(&wait, 1, static_cast<int>(std::min<decltype(left)>(left, 40)));
-        if (count > 0)
+        const auto wait =
+            socket_.wait(event, std::chrono::milliseconds(std::min<decltype(left)>(left, 40)));
+        if (wait == platform::Socket::Wait::Ready)
             return {};
-        if (count < 0 && errno != EINTR)
+        if (wait == platform::Socket::Wait::Broken)
             return std::unexpected(broken);
     }
 }
 
 Outcome<void> DevTools::send(std::string_view data, std::stop_token stop, Time deadline) {
-    int flags = 0;
-#ifdef MSG_NOSIGNAL
-    flags = MSG_NOSIGNAL;
-#endif
     while (!data.empty()) {
-        const auto count = ::send(fd_, data.data(), data.size(), flags);
-        if (count > 0)
-            data.remove_prefix(static_cast<std::size_t>(count));
-        else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            if (auto wait = ready(POLLOUT, stop, deadline); !wait)
-                return wait;
-        } else if (errno != EINTR)
+        const auto count = socket_.send(data);
+        if (!count)
             return std::unexpected(broken);
+        data.remove_prefix(*count);
+        if (*count == 0)
+            if (auto wait = ready(platform::Socket::Event::Write, stop, deadline); !wait)
+                return wait;
     }
     return {};
 }
@@ -174,56 +166,38 @@ Outcome<void> DevTools::send(std::string_view data, std::stop_token stop, Time d
 Outcome<void> DevTools::fill(std::size_t size, std::stop_token stop, Time deadline) {
     std::array<char, 65536> buffer;
     while (input_.size() < size) {
-        const auto count = recv(fd_, buffer.data(), buffer.size(), 0);
-        if (count > 0)
-            input_.append(buffer.data(), static_cast<std::size_t>(count));
-        else if (count == 0)
+        const auto count = socket_.receive(buffer);
+        if (!count)
             return std::unexpected(broken);
-        else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            if (auto wait = ready(POLLIN, stop, deadline); !wait)
+        input_.append(buffer.data(), *count);
+        if (*count == 0)
+            if (auto wait = ready(platform::Socket::Event::Read, stop, deadline); !wait)
                 return wait;
-        } else if (errno != EINTR)
-            return std::unexpected(broken);
     }
     return {};
 }
 
 Outcome<void> DevTools::connect(BrowserAddress address, std::stop_token stop, Time deadline) {
+    input_.clear();
+    partial_.clear();
+    next_ = 0;
     if (address.socketPath.empty()) {
         auto found = discover(address, stop, deadline);
         if (!found)
             return std::unexpected(found.error());
         address = std::move(*found);
     }
-    addrinfo hints{}, *list = nullptr;
-    hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
-    hints.ai_socktype = SOCK_STREAM;
-    const auto port = std::to_string(address.port);
-    if (getaddrinfo(address.host.c_str(), port.c_str(), &hints, &list) != 0)
+    if (!socket_.open(address.host, address.port))
         return std::unexpected(unreachable);
-    std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> owned(list, freeaddrinfo);
-    fd_ = socket(list->ai_family, SOCK_STREAM, 0);
-    if (fd_ < 0 || fcntl(fd_, F_SETFD, FD_CLOEXEC) || fcntl(fd_, F_SETFL, O_NONBLOCK))
+    if (auto wait = ready(platform::Socket::Event::Write, stop, deadline); !wait)
+        return wait;
+    if (!socket_.connected())
         return std::unexpected(unreachable);
-#ifdef SO_NOSIGPIPE
-    const int one = 1;
-    if (setsockopt(fd_, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)))
-        return std::unexpected(unreachable);
-#endif
-    if (::connect(fd_, list->ai_addr, list->ai_addrlen) != 0) {
-        if (errno != EINPROGRESS)
-            return std::unexpected(unreachable);
-        if (auto wait = ready(POLLOUT, stop, deadline); !wait)
-            return wait;
-        int error = 0;
-        socklen_t size = sizeof(error);
-        if (getsockopt(fd_, SOL_SOCKET, SO_ERROR, &error, &size) || error)
-            return std::unexpected(unreachable);
-    }
     // No Origin header: Chrome refuses pages, and a page always sends one. The key only guards
     // against caches between the two ends, and there are none on loopback.
     const auto host = address.host.contains(':') ? "[" + address.host + "]" : address.host;
-    const auto request = "GET " + address.socketPath + " HTTP/1.1\r\nHost: " + host + ":" + port +
+    const auto request = "GET " + address.socketPath + " HTTP/1.1\r\nHost: " + host + ":" +
+                         std::to_string(address.port) +
                          "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                          "Sec-WebSocket-Version: 13\r\n"
                          "Sec-WebSocket-Key: cGFwZXJicmlkZ2UtY3BwIQ==\r\n\r\n";
@@ -250,8 +224,7 @@ Outcome<void> DevTools::frame(int opcode, std::string_view data, std::stop_token
     out += static_cast<char>(0x80 | (wide == 0 ? size : wide == 2 ? 126 : 127));
     for (int i = wide - 1; i >= 0; --i)
         out += static_cast<char>(static_cast<std::uint64_t>(size) >> (8 * i));
-    std::random_device random;
-    const auto mask = random();
+    const auto mask = rng_();
     for (int i = 0; i < 4; ++i)
         out += static_cast<char>(mask >> (8 * i));
     for (std::size_t i = 0; i < size; ++i)

@@ -1,3 +1,4 @@
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <paperbridge/app/readaloud.hpp>
 #include <paperbridge/app/research.hpp>

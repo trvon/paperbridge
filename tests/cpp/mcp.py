@@ -909,7 +909,7 @@ class Stdio(unittest.TestCase):
         key = self.hit.split(":")[1]
         digest = key.ljust(64, "a")
         path = self.home / "text" / key[:2] / f"{digest}.txt"
-        path.parent.mkdir(parents=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
         row = {
             "paper": {
@@ -951,7 +951,15 @@ class Stdio(unittest.TestCase):
 
     def test_document_budget(self):
         key = self.hit.split(":")[1]
-        self.seed_text("x" * 32001)
+        self.seed_text("x" * 40000)
+        with ref.server(BINARY, "full", self.home, self.env) as rpc:
+            start(rpc)
+            tree = ref.tool_result(rpc, "get_paper_structure", item_key=key)
+            self.assertEqual(len(tree["sections"][0]["text"]), 40000)
+            args = {"item_key": key, "selector": "sections[0].text"}
+            value = ref.tool_result(rpc, "query_paper", **args)["value"]
+            self.assertEqual(len(value), 40000)
+        self.seed_text("Method\n" + "x" * 70000)
         with ref.server(BINARY, "full", self.home, self.env) as rpc:
             start(rpc)
             for name, extra in [
@@ -966,6 +974,10 @@ class Stdio(unittest.TestCase):
                 self.assertEqual(
                     reply["structuredContent"]["error"], "response_too_large"
                 )
+                (step,) = reply["structuredContent"]["recovery"]
+                self.assertEqual(step["tool"], "open_paper")
+                page = ref.tool_result(rpc, "open_paper", **step["arguments"])
+                self.assertTrue(page["structure_page"]["truncated"])
             self.assertEqual(
                 ref.tool_result(
                     rpc, "query_paper", item_key=key, selector="metadata.title"
@@ -1386,6 +1398,8 @@ class Stdio(unittest.TestCase):
 
         def access(env, **args):
             env = {f"PAPERBRIDGE_INSTITUTION_{k}": v for k, v in env.items()}
+            # Asks nobody. providers.py checks the lookups.
+            env["PAPERBRIDGE_ALLOW_PROVIDERS"] = "0"
             with ref.server(BINARY, "full", self.home, {**self.env, **env}) as rpc:
                 start(rpc)
                 reply = rpc("tools/call", name="resolve_source_access", arguments=args)
@@ -1581,7 +1595,7 @@ class Stdio(unittest.TestCase):
                 self.assertFalse(info["read_library"])
 
     def test_profiles(self):
-        guide = (ROOT / "docs/skill-next.md").read_text()
+        guide = (ROOT / "docs/skill.md").read_text()
         for profile in ("core", "full"):
             with (
                 self.subTest(profile=profile),

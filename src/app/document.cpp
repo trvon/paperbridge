@@ -76,6 +76,8 @@ Outcome<Selection> parseSelector(std::string_view path) {
                                                             {"sections", Field::Sections}};
     if (auto it = roots.find(path); it != roots.end())
         return Selection{it->second};
+    if (path.starts_with("references") || path.starts_with("figures"))
+        return Selection{Field::Detail};
     bool author = path.starts_with("metadata.authors[");
     if (!author && !path.starts_with("sections["))
         return std::unexpected(invalid);
@@ -104,7 +106,9 @@ std::string_view trim(std::string_view s) {
     s.remove_prefix(std::min(s.size(), s.find_first_not_of(spaces)));
     return s.substr(0, s.find_last_not_of(spaces) + 1);
 }
-std::string_view sectionName(std::string_view line) {
+} // namespace
+
+std::string_view sectionKind(std::string_view line) {
     if (line.size() > 128)
         return {};
     line = trim(line);
@@ -128,7 +132,6 @@ std::string_view sectionName(std::string_view line) {
     auto it = known.find(name);
     return it == known.end() ? std::string_view{} : it->second;
 }
-} // namespace
 
 Outcome<std::vector<Section>> extractSections(std::string_view text, std::stop_token stop) {
     std::vector<Section> sections;
@@ -144,14 +147,14 @@ Outcome<std::vector<Section>> extractSections(std::string_view text, std::stop_t
         std::ranges::replace(title, '_', ' ');
         auto n = ++counts[kind];
         sections.push_back({title, n == 1 ? kind : kind + "-" + std::to_string(n),
-                            kind == "body" ? "other" : kind, body});
+                            kind == "body" ? "other" : kind, body, 1});
     };
     for (size_t pos = 0; pos < text.size();) {
         if (stop.stop_requested())
             return std::unexpected(kCancelled);
         const auto end = text.find('\n', pos);
         const auto next = end == text.npos ? text.size() : end + 1;
-        if (auto name = sectionName(text.substr(pos, end - pos)); !name.empty()) {
+        if (auto name = sectionKind(text.substr(pos, end - pos)); !name.empty()) {
             emit(pos);
             if (sections.size() >= 256)
                 return std::unexpected(

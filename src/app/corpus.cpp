@@ -1,4 +1,5 @@
 #include <paperbridge/app/corpus.hpp>
+#include <paperbridge/app/platform.hpp>
 
 #include <sqlite3.h>
 #include <blake3.h>
@@ -7,13 +8,16 @@
 #include <fstream>
 #include <memory>
 #include <set>
+#include <unordered_set>
 
 namespace paperbridge {
 namespace fs = std::filesystem;
 
 Outcome<std::string> loadFile(const fs::path& file) {
     constexpr auto kMaxBytes = 64 * 1024 * 1024;
-    if (!fs::is_regular_file(fs::symlink_status(file))) {
+    std::error_code ec;
+    const auto status = fs::symlink_status(file, ec);
+    if (ec || !fs::is_regular_file(status)) {
         return std::unexpected(
             Failure{"not_found", "Missing local file. Check --corpus and the requested view."});
     }
@@ -38,6 +42,7 @@ std::string contentHash(std::string_view bytes) {
     blake3_hasher_finalize(&state, digest, sizeof(digest));
     constexpr auto hex = "0123456789abcdef";
     std::string result;
+    result.reserve(BLAKE3_OUT_LEN * 2);
     for (auto b : digest) {
         result += hex[b >> 4];
         result += hex[b & 15];
@@ -56,11 +61,11 @@ Outcome<std::string> loadBlob(const fs::path& root, std::string_view id, const s
     }
     const auto dir = root / (pdf ? "files" : "text");
     auto shard = dir / hash.substr(0, 2);
-    if (fs::is_symlink(dir) || fs::is_symlink(shard)) {
+    if (platform::isLink(dir) || platform::isLink(shard)) {
         return std::unexpected(kInvalidCorpus);
     }
     const auto file = shard / (hash + (pdf ? ".pdf" : ".txt"));
-    if (fs::is_symlink(file))
+    if (platform::isLink(file))
         return std::unexpected(kInvalidCorpus);
     return loadFile(file);
 }
@@ -79,14 +84,15 @@ Outcome<std::string> loadPdf(const fs::path& root, std::string_view id, const st
 }
 
 namespace {
-using Database = std::unique_ptr<sqlite3, decltype(&sqlite3_close)>;
+using Database = std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)>;
 using Statement = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
 constexpr auto kIndexName = "paperbridge-fts.sqlite3";
 constexpr Failure kIndexError{
     "index_error",
     "Check corpus permissions and SQLite FTS5 support, then rebuild the index with reindex."};
 
-// Ends inside a write transaction.
+// Ends inside a write transaction. Stays in rollback-journal mode so no -wal/-shm sidecars
+// appear in a corpus shared with Rust rollback checks.
 constexpr auto kIndexSchema = R"sql(
     BEGIN IMMEDIATE;
     CREATE TABLE IF NOT EXISTS manifest (hash TEXT NOT NULL UNIQUE);
@@ -99,11 +105,16 @@ constexpr auto kInsertBody = "INSERT INTO bodies(body,rowid) VALUES(?,?)";
 
 Outcome<Database> openIndex(const fs::path& path, int flags) {
     // Resolve the selected root (e.g. macOS /var -> /private/var), not the index itself.
-    const auto file = fs::canonical(path.parent_path()) / path.filename();
+    std::error_code ec;
+    const auto parent = fs::canonical(path.parent_path(), ec);
+    if (ec) {
+        return std::unexpected(kIndexError);
+    }
+    const auto file = parent / path.filename();
     sqlite3* raw = nullptr;
     const auto rc =
         sqlite3_open_v2(file.string().c_str(), &raw, flags | SQLITE_OPEN_NOFOLLOW, nullptr);
-    Database db(raw, sqlite3_close);
+    Database db(raw, sqlite3_close_v2);
     if (rc != SQLITE_OK) {
         return std::unexpected(kIndexError);
     }
@@ -180,13 +191,16 @@ Outcome<void> updateIndex(const fs::path& root, std::span<const CachedPaper> pap
     auto* db = connection->get();
     if (sqlite3_exec(db, kIndexSchema, nullptr, nullptr, nullptr) != SQLITE_OK)
         return std::unexpected(kIndexError);
-    std::set<std::string> known;
+    std::unordered_set<std::string> known;
     sqlite3_int64 last = 0;
     {
         auto rows = prepare(db, "SELECT hash, rowid FROM manifest");
         int rc = SQLITE_ERROR;
         while (rows && (rc = sqlite3_step(rows.get())) == SQLITE_ROW) {
-            known.emplace(reinterpret_cast<const char*>(sqlite3_column_text(rows.get(), 0)));
+            const auto* text = sqlite3_column_text(rows.get(), 0);
+            if (!text)
+                return std::unexpected(kIndexError);
+            known.emplace(reinterpret_cast<const char*>(text));
             last = std::max(last, sqlite3_column_int64(rows.get(), 1));
         }
         if (rc != SQLITE_DONE)
@@ -213,10 +227,58 @@ Outcome<void> updateIndex(const fs::path& root, std::span<const CachedPaper> pap
     return {};
 }
 
+Outcome<void> indexPaper(const fs::path& root, const CachedPaper& paper) {
+    auto connection = openIndex(root / kIndexName, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+    if (!connection)
+        return std::unexpected(connection.error());
+    auto* db = connection->get();
+    if (sqlite3_exec(db, kIndexSchema, nullptr, nullptr, nullptr) != SQLITE_OK)
+        return std::unexpected(kIndexError);
+    if (!paper.fullText) {
+        if (sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK)
+            return std::unexpected(kIndexError);
+        return {};
+    }
+    {
+        auto exists = prepare(db, "SELECT 1 FROM manifest WHERE hash = ?");
+        if (!exists || !bindText(exists.get(), paper.hash))
+            return std::unexpected(kIndexError);
+        const int rc = sqlite3_step(exists.get());
+        if (rc == SQLITE_ROW) {
+            if (sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK)
+                return std::unexpected(kIndexError);
+            return {};
+        }
+        if (rc != SQLITE_DONE)
+            return std::unexpected(kIndexError);
+    }
+    const auto body = loadText(root, paper.id, paper.hash);
+    if (!body) {
+        static_cast<void>(sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr));
+        return {};
+    }
+    sqlite3_int64 nextRow = 1;
+    {
+        auto maxStmt = prepare(db, "SELECT COALESCE(MAX(rowid), 0) + 1 FROM manifest");
+        if (!maxStmt || sqlite3_step(maxStmt.get()) != SQLITE_ROW)
+            return std::unexpected(kIndexError);
+        nextRow = sqlite3_column_int64(maxStmt.get(), 0);
+    }
+    auto keys = prepare(db, kInsertKey);
+    auto bodies = prepare(db, kInsertBody);
+    if (!keys || !bodies || !insertRow(keys.get(), paper.hash, nextRow) ||
+        !insertRow(bodies.get(), *body, nextRow))
+        return std::unexpected(kIndexError);
+    if (sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK)
+        return std::unexpected(kIndexError);
+    return {};
+}
+
 Outcome<void> matchBodies(const fs::path& root, const SearchRequest& request,
                           std::span<CachedPaper> papers) {
     const auto path = root / kIndexName;
-    if (papers.empty() || !fs::exists(path)) {
+    std::error_code existsEc;
+    if (papers.empty() || !fs::exists(path, existsEc) || existsEc) {
         return {};
     }
     auto interrupted = [&request] { return request.stop.stop_requested() || request.expired(); };
@@ -228,6 +290,19 @@ Outcome<void> matchBodies(const fs::path& root, const SearchRequest& request,
         connection->get(), 1000,
         [](void* context) -> int { return (*static_cast<decltype(interrupted)*>(context))(); },
         &interrupted);
+    {
+        // The first import creates the file a moment before the tables. It has no texts yet.
+        auto table = prepare(connection->get(), "SELECT 1 FROM sqlite_schema WHERE name='bodies'");
+        if (!table)
+            return std::unexpected(kIndexError);
+        const int probe = sqlite3_step(table.get());
+        if (interrupted())
+            return std::unexpected(request.stop.stop_requested() ? kCancelled : kTimeout);
+        if (probe == SQLITE_DONE)
+            return {};
+        if (probe != SQLITE_ROW)
+            return std::unexpected(kIndexError);
+    }
     auto stmt = prepare(connection->get(), "SELECT m.hash FROM bodies JOIN manifest m "
                                            "ON m.rowid = bodies.rowid WHERE bodies MATCH ?");
     // MATCH has its own expression language. Treat user input as one literal phrase.
@@ -244,7 +319,7 @@ Outcome<void> matchBodies(const fs::path& root, const SearchRequest& request,
     if (!stmt || !bindText(stmt.get(), phrase)) {
         return std::unexpected(kIndexError);
     }
-    std::set<std::string> matches;
+    std::unordered_set<std::string> matches;
     int rc;
     while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
         const auto* hash = sqlite3_column_text(stmt.get(), 0);

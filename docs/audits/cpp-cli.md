@@ -6,22 +6,53 @@ command in `cpp_path` and the differences in `cpp`.
 
 ## State
 
-48 of 49 Rust commands have a C++ path. Missing: `update`, which belongs to the
-release work: run now, it would put the Rust version back. These outcomes of present
-commands are also missing:
+All 49 Rust commands have a C++ path. Four optional parts came last. How they differ
+from Rust 2.5.0:
 
-- `papers search`: `--log-yams`, `--audit-jsonl`
-- `papers refs`, `cited-by`, `related`: the stored citation graph, `--refresh`
-- `papers access`: holdings lookup
-- DOI lookup: `oa_pdf_url`
-- `item`, `collection`: hybrid mode
-- `status`: a live check that Zotero answers
+| Setting | Same as Rust | Different in C++ |
+| --- | --- | --- |
+| `grobid_url`, `grobid_auto_spawn`, `grobid_image`, `grobid_timeout_secs` | Structure of a Zotero PDF comes from GROBID. A failure falls back to the indexed text, with the reason in `source` | The container listens on this computer only; Rust opens port 8070 to the network. Original reference texts are requested. `[n]` headings give correct levels (Rust reads `2.` as level 2). Text keeps its paragraphs and has no space before a full stop |
+| source `research` | Runs `yams search`, `yams cat` and `yams list`. A paper is a PDF or a `paper-NAME` folder below `research/` | The query is not expanded. Text includes `main`, and both `evaluation` and `results`; Rust leaves out `main` and keeps one of the two. A hash of any other document is refused; Rust opens it. `item_key` is the bare hash. `PAPERBRIDGE_RESEARCH_SNAPSHOT` still replaces YAMS |
+| `paperseed_auto_download` | A search stores open-access PDFs: a direct link, then Unpaywall, then OpenAlex | Off by default (Rust: on). Only HTTPS and public addresses, at most 5 redirects. The command stores after it has printed its results and names each paper on stderr. It starts no new download after one minute, and leaves 3 s between arXiv downloads: five arXiv papers took 16 s |
+| `paperseed_yams_enabled` | Stored papers are also added to YAMS, and `yams_hash` is kept in the record | Off by default (Rust: on). `yams_indexed` in the answer says whether it worked |
+
+Two earlier rules of the C++ version no longer hold: the server now runs `yams`, and with
+`paperseed_auto_download` a search saves files. `yams` gets the user's environment without
+Paperbridge's own variables, so it never sees a key from there.
+
+`yams` 0.26.1 took a real copy in a separate store: hash, title, DOI, authors, venue and year were
+right. The rule "public addresses only" has a test for the addresses, and real downloads pass it. No
+test shows a refusal at the socket, because tests use a server on this computer and turn it off.
+
+Some publishers answer programs with an error page, for example Nature. Their PDFs are not
+stored. Checked against real services on 2026-12-24: arXiv, PLOS and Copernicus PDFs were stored,
+the last two as `cc-by`. GROBID 0.8.1, started by the program, read a 15-page paper into 24
+sections, 40 references and 9 figures: 32 s with the container start, 2 to 3 s after that. The
+container keeps running when Paperbridge ends, until `docker stop`.
+
+`timeout_secs`, `log_level`, `browser_command` and `hf_token` are not read either.
+`config check` lists settings that are not read.
+
+New in this version:
+
+- `update` installs the newest version with npm. It works only in a copy that npm
+  installed, and never goes back to an older version. Rust runs `npm install`
+  without a check: npm has 2.2.1, so Rust 2.5.0 would replace itself with that. On
+  Windows the command is printed, because a running program cannot be replaced.
+- `papers search` in a terminal names a newer version on stderr. It asks npm at most
+  once a day, and only for a copy from npm. `update_check_enabled = false` stops it.
+- `papers search --audit-jsonl FILE` and `--log-yams` record a search and its hits.
+- `papers refs`, `cited-by` and `related` [store their lists](cpp-citations.md).
+  `--refresh` reads one again.
+- `papers access` asks the library's resolver what it holds.
+- `status --online` asks Zotero whether it answers. Without it nothing is contacted.
+- `item` and `collection` work in `hybrid` mode.
 
 ## Commands
 
 | Group | Commands |
 | --- | --- |
-| top level | `serve`, `status`, `skill`, `completions` |
+| top level | `serve`, `status`, `skill`, `completions`, `update` |
 | `browser` | `start`, `status`, `stop` |
 | `config` | `init`, `get`, `set`, `unset`, `check`, `path`, `snippet` |
 | `papers` | `search`, `open`, `quote`, `check`, `skill`, `list`, `add`, `remove`, `export`, `share`, `reindex`, `status`, `refs`, `cited-by`, `related`, `access`, `fetch`, `download` |
@@ -152,8 +183,20 @@ its options.
 | Built CLI checked | yes; `tests/cpp/papers.py`, `cli_audit.py` |
 | JSON has IDs and state | yes |
 | Aliases hidden, with notice | yes |
-| Top-level sprawl | 10 entries; Rust has 12, of which `update` is still to come |
+| Top-level sprawl | 11 entries; Rust has 12 |
 
 Counts for the core jobs come from `cli_journeys.py`, sections "Now".
+
+Reviewed again on 2026-12-24 for the four optional parts, also against
+[llm-interface.md](../design/llm-interface.md):
+
+- Six settings, no new command. A wrong value names the right ones.
+- `Stored paperseed:ID` lines and the YAMS warning go to stderr after the result, also with
+  `--json`. stdout stays valid JSON and the exit status is 0, so they are notes, not errors.
+- `yams_indexed` appears after `add` and `fetch` only if the setting is on. In search hits it is
+  always there.
+- `response_too_large` from the structure tools has a bounded `open_paper` call in `recovery`, as
+  the design asks. It named `backend_info` before.
+- `try` in MCP errors named the development program, `paperbridge-cpp status`. Now `paperbridge status`.
 
 Usage errors are JSON with `--json`. The Rust rule keeps them parser-native.

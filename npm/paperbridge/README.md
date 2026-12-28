@@ -1,43 +1,17 @@
 # paperbridge
 
-MCP and CLI bridge for Zotero search, collections, PDF/full-text retrieval, and DOI/Crossref resolution.
-
-## Install
+Search, read and keep research papers, from the command line or as an MCP server.
 
 ```bash
 npm install -g paperbridge
+
+paperbridge papers search "sparse attention" --limit 5
+paperbridge papers check 10.1038/nature12373    # record, retractions, corrections
+paperbridge config init                         # connect Zotero
+paperbridge config snippet claude               # setup for an MCP client; or opencode, pi
 ```
 
-## Usage
+Runs on macOS 14 (arm64, x64), Linux x64 with glibc 2.34, and Windows x64.
 
-```bash
-paperbridge config init --interactive
-paperbridge config validate
-paperbridge query --q "machine learning" --limit 3
-```
-
-## MCP Server
-
-Run as an MCP server for Claude, OpenCode, or any MCP-compatible host:
-
-```bash
-paperbridge serve
-```
-
-## DOI / Crossref
-
-Resolve a DOI to structured citation metadata:
-
-```bash
-paperbridge resolve-doi --doi "10.1038/nature12373"
-```
-
-## Other install methods
-
-- **Homebrew**: `brew tap trvon/paperbridge && brew install paperbridge`
-- **GitHub Releases**: [Download binaries](https://github.com/trvon/paperbridge/releases)
-- **From source**: `./setup.sh`
-
-## Documentation
-
-See the full [README on GitHub](https://github.com/trvon/paperbridge).
+Upgrading from 2.x, all settings and commands:
+[USAGE.md](https://github.com/trvon/paperbridge/blob/main/USAGE.md).

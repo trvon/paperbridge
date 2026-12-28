@@ -1,3 +1,4 @@
+#include <nlohmann/json.hpp>
 #include "console.hpp"
 #include <paperbridge/app/discovery.hpp>
 #include <paperbridge/app/library.hpp>
@@ -34,6 +35,10 @@ std::vector<std::string> nextSteps(std::string_view code) {
         return {"paperbridge config init --key-file FILE"};
     if (code == "index_error")
         return {"paperbridge papers reindex"};
+    if (code == "update_failed")
+        return {"npm install -g paperbridge@latest"};
+    if (code == "yams_unavailable")
+        return {"yams doctor"};
     if (code == "no_doi")
         return {"paperbridge papers search TITLE", "paperbridge papers add FILE --metadata JSON"};
     if (code == "page_not_found")
@@ -166,6 +171,10 @@ std::vector<std::string> currentRoute(std::vector<std::string> words) {
         for (auto& word : rest) {
             if (query && (word == "--snippet" || word == "--verbatim"))
                 word = "--text";
+            else if (query && word.starts_with("--snippet="))
+                word = "--text=" + word.substr(10);
+            else if (query && word.starts_with("--verbatim="))
+                word = "--text=" + word.substr(11);
             if (search && (word == "-q" || word == "--q"))
                 word = "--query";
         }

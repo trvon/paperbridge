@@ -24,6 +24,8 @@ inline constexpr Failure kInvalidCorpus{"invalid_corpus",
 // each other.
 [[nodiscard]] Outcome<void> updateIndex(const std::filesystem::path& root,
                                         std::span<const CachedPaper> papers);
+// Incrementally indexes a single paper's text if not already present in the FTS5 manifest.
+[[nodiscard]] Outcome<void> indexPaper(const std::filesystem::path& root, const CachedPaper& paper);
 [[nodiscard]] Outcome<void> matchBodies(const std::filesystem::path& root,
                                         const SearchRequest& request,
                                         std::span<CachedPaper> papers);

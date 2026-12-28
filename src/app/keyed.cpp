@@ -1,3 +1,4 @@
+#include <nlohmann/json.hpp>
 #include <paperbridge/app/providers.hpp>
 
 namespace paperbridge {

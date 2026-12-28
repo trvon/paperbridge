@@ -1,5 +1,6 @@
 #include "browser.hpp"
 #include "console.hpp"
+#include <CLI/CLI.hpp>
 
 namespace paperbridge {
 Browser::Browser(CLI::App& app) {

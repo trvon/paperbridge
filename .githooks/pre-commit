@@ -1,25 +1,17 @@
 #!/usr/bin/env bash
+# Check the format of staged files. Tools that are not installed are skipped.
 set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
 
-echo "==> pre-commit: cargo fmt --check"
-cargo fmt --check || { echo "Run 'cargo fmt' to fix formatting."; exit 1; }
+staged() {
+  git diff --cached --name-only --diff-filter=ACM -z -- "$@"
+}
 
-echo "==> pre-commit: cargo clippy"
-cargo clippy -- -D warnings || { echo "Fix clippy warnings before committing."; exit 1; }
-
-echo "==> pre-commit: opengrep"
-if [[ -x .githooks/opengrep-pre-commit ]]; then
-    bash .githooks/opengrep-pre-commit || true
-else
-    echo "opengrep hook not found, skipping"
+if command -v ruff >/dev/null; then
+  staged 'tests/cpp/*.py' | xargs -0 -r ruff check --quiet
+  staged 'tests/cpp/*.py' | xargs -0 -r ruff format --check --quiet
 fi
-
-echo "==> pre-commit: cargo deny check"
-if command -v cargo-deny >/dev/null 2>&1; then
-    cargo deny check advisories bans sources || { echo "Fix cargo-deny issues."; exit 1; }
-else
-    echo "cargo-deny not installed, skipping (install: cargo install cargo-deny)"
+if command -v actionlint >/dev/null; then
+  staged '.github/workflows/*.yml' | xargs -0 -r actionlint
 fi
-
-echo "==> pre-commit: cargo test"
-cargo test --quiet || { echo "Tests failed."; exit 1; }
+git diff --cached --check

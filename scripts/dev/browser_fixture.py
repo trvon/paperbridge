@@ -34,6 +34,8 @@ class Web:
     def __init__(self):
         self.pages, self.works, self.requests, self.delay = {}, {}, [], {}
         self.attachments = set()  # URLs that a browser saves instead of showing.
+        self.arxiv = {}  # Path -> status, type and body.
+        self.checks = {}  # URL -> page that it answers with until a tab opens it.
 
     def html(self, url, body):
         self.pages[url] = (200, "text/html; charset=utf-8", body.encode())
@@ -45,20 +47,27 @@ class Web:
         self.pdf(url, data)
         self.attachments.add(url)
 
+    def check(self, url, body):
+        self.checks[url] = (200, "text/html; charset=utf-8", body.encode())
+
     def redirect(self, url, target):
         self.pages[url] = target
 
-    def get(self, url):
+    def get(self, url, opened=False):
         self.requests.append(url)
         time.sleep(self.delay.get(url, 0))
+        if opened:
+            self.checks.pop(url, None)
+        elif url in self.checks:
+            return self.checks[url]
         return self.pages.get(url, (404, "text/html", b"<title>Not found</title>"))
 
-    def load(self, url):
+    def load(self, url, opened=False):
         """Follow redirects like a browser. Returns the final URL, response and any http:// hop."""
         insecure = False
         for _ in range(10):
             insecure |= url.startswith("http://")
-            found = self.get(url)
+            found = self.get(url, opened)
             if not isinstance(found, str):
                 return url, found, insecure
             url = urljoin(url, found)
@@ -82,10 +91,15 @@ class Handler(BaseHTTPRequestHandler):
                 if work
                 else (404, "text/plain", b"")
             )
+        elif path.startswith("/arxiv/"):
+            web.requests.append(path)
+            found = web.arxiv.get(path.split("?")[0], (404, "text/plain", b""))
         else:
             host = self.headers["Host"].removesuffix(":443").removesuffix(":80")
             url = f"{self.server.scheme}://{host}{path}"
-            found, attachment = web.get(url), url in web.attachments
+            opened = self.headers.get("Sec-Fetch-Mode") == "navigate"
+            found = web.get(url, opened)
+            attachment = url in web.attachments and url not in web.checks
         if isinstance(found, str):
             self.send_response(302)
             self.send_header("Location", found)
@@ -141,7 +155,7 @@ class FakeChrome:
         self.socket_url = None
         self.process = {"type": "browser", "id": os.getpid()}
         self.cookies, self.closing = [], lambda: None
-        self.fragment = False
+        self.fragment = self.deny = False
         self.scripts, self.lie, self.downloads = [], None, []
         self.refuse = self.slow = None  # Fail this command, or answer it after 3 s.
 
@@ -186,11 +200,12 @@ class FakeChrome:
             return {}
         assert tab is not None, method
         if method == "Page.navigate":
-            url, (_, kind, body), insecure = self.web.load(params["url"])
+            url, (_, kind, body), insecure = self.web.load(params["url"], True)
             if insecure:
                 return {"frameId": "F", "errorText": "net::ERR_BLOCKED_BY_CLIENT"}
             if url in self.web.attachments:
-                self.downloads.append(url)
+                if not self.deny:
+                    self.downloads.append(url)
                 return {"frameId": "F", "errorText": "net::ERR_ABORTED"}
             page = "html" in kind
             tab.update(
@@ -200,6 +215,9 @@ class FakeChrome:
                 html=body.decode() if page else "",
             )
             return {"frameId": "F"}
+        if method == "Page.setDownloadBehavior":
+            self.deny = params["behavior"] == "deny"
+            return {}
         if method == "Network.loadNetworkResource":
             assert params["frameId"] == "F" and params["options"]["includeCredentials"]
             _, (status, kind, self.blob), _ = self.web.load(params["url"])

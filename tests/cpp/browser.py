@@ -198,13 +198,15 @@ class StandIn(Case):
         self.assertIn("--remote-debugging-port=" + self.url.rsplit(":", 1)[1], words)
         self.assertIn("--headless=new", words)
         self.assertNotIn("PAPERBRIDGE", (self.home / "env").read_text())
-        self.assertEqual(self.profile.stat().st_mode & 0o777, 0o700)
+        if os.name == "posix":
+            self.assertEqual(self.profile.stat().st_mode & 0o777, 0o700)
         mine = self.home / "mine"
         mine.mkdir(mode=0o755)
         self.run_command(
             "start", "--chrome", chrome, "--profile-dir", str(mine), code=1
         )
-        self.assertEqual(mine.stat().st_mode & 0o777, 0o755)
+        if os.name == "posix":
+            self.assertEqual(mine.stat().st_mode & 0o777, 0o755)
         missing = self.run_command("start", "--chrome", "/nonexistent", code=1)
         self.assertEqual(missing["error"], "browser_not_found")
 

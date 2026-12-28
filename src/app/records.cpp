@@ -1,3 +1,4 @@
+#include <nlohmann/json.hpp>
 #include <paperbridge/app/corpus.hpp>
 #include <paperbridge/app/discovery.hpp>
 #include <paperbridge/app/identity.hpp>
@@ -99,15 +100,13 @@ std::vector<utf8proc_int32_t> characters(std::string_view text) {
 
 std::string encoded(std::span<const utf8proc_int32_t> text) {
     std::string result;
+    result.reserve(text.size());
     for (const auto c : text) {
         utf8proc_uint8_t bytes[4];
         const auto width = utf8proc_encode_char(c, bytes);
         result.append(reinterpret_cast<const char*>(bytes), static_cast<std::size_t>(width));
     }
-    const auto first = result.find_first_not_of(" \t\r\n");
-    return first == result.npos
-               ? ""
-               : result.substr(first, result.find_last_not_of(" \t\r\n") - first + 1);
+    return result;
 }
 } // namespace
 
@@ -115,7 +114,8 @@ Outcome<Json> findPaper(const fs::path& root, std::string_view id) try {
     constexpr Failure missing{"not_found", "The corpus has no such paper."};
     if (id.starts_with("paperseed:"))
         id.remove_prefix(10);
-    if (!fs::exists(root / "corpus.json"))
+    std::error_code existsEc;
+    if (!fs::exists(root / "corpus.json", existsEc) || existsEc)
         return std::unexpected(missing);
     auto catalog = loadCatalog(root);
     if (!catalog)
@@ -167,6 +167,21 @@ bool indexStored(const fs::path& root) try {
     return false;
 }
 
+bool indexStoredPaper(const fs::path& root, const Json& paper) try {
+    const auto& metadata = paper.at("metadata");
+    CachedPaper entry{};
+    entry.id = metadata.at("id").get<std::string>();
+    entry.hash = paper.contains("file") ? paper.at("file").value("hash", "") : "";
+    if (entry.hash.size() == 64 && entry.id.size() == 12 && entry.hash.starts_with(entry.id)) {
+        std::error_code ec;
+        const auto textPath = root / "text" / entry.hash.substr(0, 2) / (entry.hash + ".txt");
+        entry.fullText = fs::is_regular_file(fs::symlink_status(textPath, ec)) && !ec;
+    }
+    return static_cast<bool>(indexPaper(root, entry));
+} catch (const Json::exception&) {
+    return false;
+}
+
 Json paperSummary(const fs::path& root, const Json& row) {
     const auto& paper = row.at("paper");
     const auto& metadata = paper.at("metadata");
@@ -202,19 +217,60 @@ std::string bibtex(const Json& metadata) {
         authors += (authors.empty() ? "" : " and ") + escaped(name);
     if (const auto it = metadata.find("year"); it != metadata.end() && !it->is_null())
         year = it->is_string() ? it->get<std::string>() : it->dump();
-    const auto type = text(metadata, {"work_type"});
-    const bool book = type == "book" || type == "monograph";
-    std::string result = std::string(book ? "@book{" : "@article{") + key;
+
+    const auto itemType = text(metadata, {"item_type", "work_type"});
+    const char* entryType = "article";
+    if (itemType == "proceedings-article")
+        entryType = "inproceedings";
+    else if (itemType == "book-chapter" || itemType == "book-section" || itemType == "book-part" ||
+             itemType == "reference-entry")
+        entryType = "incollection";
+    else if (itemType == "book" || itemType == "monograph" || itemType == "edited-book" ||
+             itemType == "reference-book" || itemType == "proceedings")
+        entryType = "book";
+    else if (itemType == "dissertation")
+        entryType = "phdthesis";
+    else if (itemType == "report" || itemType == "report-component")
+        entryType = "techreport";
+    else if (!itemType.empty() && itemType != "journal-article")
+        entryType = "misc";
+
+    std::string result = std::string("@") + entryType + "{" + key;
     auto add = [&](const char* field, const std::string& value) {
         if (!value.empty())
             result += std::string(",\n  ") + field + " = {" + value + "}";
     };
-    add("title", escaped(text(metadata, {"title"})));
+    const auto title = escaped(text(metadata, {"title"}));
+    if (!title.empty())
+        add("title", "{" + title + "}");
     add("author", authors);
+    const auto venue = escaped(
+        text(metadata, {"booktitle", "container_title", "venue", "journal", "publication_title"}));
+    const bool inBook =
+        std::string_view(entryType) == "inproceedings" || std::string_view(entryType) == "incollection";
+    if (inBook)
+        add("booktitle", venue);
+    else if (std::string_view(entryType) == "article")
+        add("journal", venue);
+    else if (std::string_view(entryType) != "book")
+        add(!text(metadata, {"booktitle"}).empty() ? "booktitle" : "journal", venue);
     add("year", year);
-    add("doi", doi);
-    add(book ? "publisher" : "journal",
-        escaped(text(metadata, {"venue", "journal", "container_title", "publication_title"})));
+    add("volume", escaped(text(metadata, {"volume"})));
+    add("number", escaped(text(metadata, {"issue", "number"})));
+    auto pages = text(metadata, {"page", "pages"});
+    if (!pages.empty() && !pages.contains("--")) {
+        const auto dash = pages.find('-');
+        if (dash != pages.npos && dash > 0 && dash + 1 < pages.size() &&
+            pages.find('-', dash + 1) == pages.npos)
+            pages = pages.substr(0, dash) + "--" + pages.substr(dash + 1);
+    }
+    add("pages", escaped(pages));
+    add("articleno", escaped(text(metadata, {"article_number"})));
+    const auto publisher = escaped(text(metadata, {"publisher"}));
+    add("publisher", !publisher.empty() ? publisher : (std::string_view(entryType) == "book" ? venue : ""));
+    add("address", escaped(text(metadata, {"publisher_location", "address"})));
+    add("doi", escaped(doi));
+    add("url", escaped(text(metadata, {"url"})));
     add("isbn", text(metadata, {"isbn"}));
     add("eprint", text(metadata, {"arxiv_id"}));
     return result + "\n}\n";
@@ -261,6 +317,8 @@ Outcome<Json> quotes(std::string_view source, const QuoteRequest& request) {
             break;
         start = end + 1;
     }
+    if (pages.size() > 1 && pages.back().find_first_not_of(" \t\r\n") == std::string_view::npos)
+        pages.pop_back();
     if (request.page && (!*request.page || *request.page > pages.size()))
         return std::unexpected(Failure{"page_not_found",
                                        "The text has no such page. Quote without --page to see "
@@ -276,6 +334,8 @@ Outcome<Json> quotes(std::string_view source, const QuoteRequest& request) {
         const auto page = characters(pages[n]);
         const std::span whole(page);
         if (needle.empty()) {
+            if (pages[n].find_first_not_of(" \t\r\n") == std::string_view::npos)
+                continue;
             ++total;
             found.push_back({{"page", n + 1},
                              {"page_char_offset", 0},

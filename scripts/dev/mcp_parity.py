@@ -1,9 +1,12 @@
 """Compare public MCP surfaces and selected offline calls. Exit 1 on any difference."""
 
 import argparse
+import base64
+import gzip
 import json
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 from library_fixture import library
@@ -203,7 +206,10 @@ def detail_probes(hit=None):
             "fetch_paper",
             {"doi": "nope", "cdp_url": "http://10.0.0.5:9222"},
         ),
-        "fetch_scheme": ("fetch_paper", {"doi": "nope", "cdp_url": "https://127.0.0.1:1"}),
+        "fetch_scheme": (
+            "fetch_paper",
+            {"doi": "nope", "cdp_url": "https://127.0.0.1:1"},
+        ),
         "fetch_url": ("fetch_paper", {"doi": "nope", "cdp_url": "junk"}),
         "fetch_login": (
             "fetch_paper",
@@ -284,7 +290,10 @@ def write_probes():
     return {
         "validate": ("validate_item", {"item": article}),
         "validate_faulty": ("validate_item", {"item": faulty}),
-        "validate_untitled": ("validate_item", {"item": {"item_type": "journalArticle"}}),
+        "validate_untitled": (
+            "validate_item",
+            {"item": {"item_type": "journalArticle"}},
+        ),
         "validate_keys": (
             "validate_item",
             {"item": {**article, "collections": ["bad"], "parent_item": ""}},
@@ -422,7 +431,7 @@ def verify_reference(profile, ref, golden):
         or sorted(ref["prompts"]) != expected["prompts"]
         or ref["session"]["protocol"] != expected["protocol"]
         or guide[0]["content"]["text"]
-        != (GOLDEN.parents[2] / "docs/skill.md").read_text()
+        != (GOLDEN.parent / "rust-2.5.0/skill.md").read_text()
     ):
         raise ValueError(f"Reference drift: {profile} surface")
     calls = ref["calls"]
@@ -570,58 +579,110 @@ def compare(expected, actual):
     return report
 
 
-def inspect_pair(reference, candidate, profile, golden, writes=False):
-    with tempfile.TemporaryDirectory() as tmp, library() as api:
-        home = Path(tmp)
-        env = sandbox(home)
-        env.update(
-            PAPERBRIDGE_ALLOW_ZOTERO="1", PAPERBRIDGE_LOOPBACK_FIXTURE_KEY="fixture"
-        )
-        config = home / "config.toml"
-        config.write_text(config.read_text().replace("http://127.0.0.1:1", api.base))
-        seed = subprocess.run(
-            [
-                reference,
-                "--json",
-                "paperseed",
-                "corpus",
-                "import",
-                "doc.txt",
-                "--title",
-                "River ecology",
-            ],
+def seed(binary, home, env):
+    """Store two documents with Rust. Returns their hit IDs."""
+    (home / "book.txt").write_text(
+        "Preface.\n\nChapter 1: River\n\nCafé water.\n\nChapter 2: Forest\n\nTrees.\n"
+    )
+    hits = []
+    for name, title in (
+        ("doc.txt", "River ecology"),
+        ("book.txt", "Watershed handbook"),
+    ):
+        saved = subprocess.run(
+            [binary, "--json", "paperseed", "corpus", "import", name, "--title", title],
             env=env,
             cwd=home,
             capture_output=True,
             check=True,
             timeout=15,
         )
-        hit = "paperseed:" + decode(seed.stdout)["metadata"]["id"]
-        (home / "book.txt").write_text(
-            "Preface.\n\nChapter 1: River\n\nCafé water.\n\nChapter 2: Forest\n\nTrees.\n"
+        hits.append("paperseed:" + decode(saved.stdout)["metadata"]["id"])
+    return hits
+
+
+def places(home, api):
+    """What differs between two runs: the disposable folder and the loopback address."""
+    return {"@HOME@": str(home), "@API@": api.base}
+
+
+def record(reference, profile, home, env, api):
+    """The answers of Rust as it gave them, and the corpus that they are about."""
+    hits = seed(reference, home, env)
+    corpus = {
+        str(path.relative_to(home)): base64.b64encode(
+            path.read_bytes().replace(str(home).encode(), b"@HOME@")
+        ).decode()
+        for path in sorted((home / "corpus").rglob("*"))
+        if path.is_file()
+    }
+    answers = inspect_profile(reference, profile, home, env, *hits)
+    if profile == "full":
+        answers["calls"] |= write_calls(reference, home, env)
+    text = json.dumps({"hits": hits, "corpus": corpus, "answers": answers})
+    for name, value in places(home, api).items():
+        text = text.replace(value, name)
+    return json.loads(text)
+
+
+def replay(saved, home, api):
+    text = json.dumps(saved)
+    for name, value in places(home, api).items():
+        text = text.replace(name, value)
+    saved = json.loads(text)
+    for name, content in saved["corpus"].items():
+        path = home / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(
+            base64.b64decode(content).replace(b"@HOME@", str(home).encode())
         )
-        imported = subprocess.check_output(
-            [
-                reference,
-                "--json",
-                "paperseed",
-                "corpus",
-                "import",
-                "book.txt",
-                "--title",
-                "Watershed handbook",
-            ],
-            env=env,
-            cwd=home,
-            timeout=15,
+    return saved["hits"], saved["answers"]
+
+
+@contextmanager
+def fixture():
+    with tempfile.TemporaryDirectory() as tmp, library() as api:
+        # Answers count the characters of paths, so every run needs one length.
+        home = Path(tmp) / ("h" * (120 - len(tmp)))
+        home.mkdir()
+        env = sandbox(home)
+        env.update(
+            PAPERBRIDGE_ALLOW_ZOTERO="1", PAPERBRIDGE_LOOPBACK_FIXTURE_KEY="fixture"
         )
-        book = "paperseed:" + decode(imported)["metadata"]["id"]
-        ref = inspect_profile(reference, profile, home, env, hit, book)
-        verify_reference(profile, ref, golden)
-        if writes and profile == "full":
-            ref["calls"] |= write_calls(reference, home, env)
+        config = home / "config.toml"
+        config.write_text(config.read_text().replace("http://127.0.0.1:1", api.base))
+        yield home, env, api
+
+
+def inspect_pair(reference, candidate, profile, golden, writes=False):
+    with fixture() as (home, env, api):
+        if reference.suffix == ".gz":
+            saved = json.loads(gzip.decompress(reference.read_bytes()))[profile]
+            hits, ref = replay(saved, home, api)
+            if not writes:
+                ref["calls"] = {
+                    k: v for k, v in ref["calls"].items() if not k.startswith("write_")
+                }
+            verify_reference(
+                profile,
+                ref
+                | {
+                    "calls": {
+                        k: v
+                        for k, v in ref["calls"].items()
+                        if not k.startswith("write_")
+                    }
+                },
+                golden,
+            )
+        else:
+            hits = seed(reference, home, env)
+            ref = inspect_profile(reference, profile, home, env, *hits)
+            verify_reference(profile, ref, golden)
+            if writes and profile == "full":
+                ref["calls"] |= write_calls(reference, home, env)
         try:
-            actual = inspect_profile(candidate, profile, home, env, hit, book)
+            actual = inspect_profile(candidate, profile, home, env, *hits)
             if writes and profile == "full":
                 actual["calls"] |= write_calls(candidate, home, env)
         except (
@@ -644,8 +705,18 @@ def inspect_pair(reference, candidate, profile, golden, writes=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("reference", type=Path)
+    parser.add_argument(
+        "reference", type=Path, help="Rust program, or its saved answers (.json.gz)"
+    )
     parser.add_argument("candidate", type=Path)
+    parser.add_argument(
+        "--record", action="store_true", help="save the answers to CANDIDATE instead"
+    )
+    parser.add_argument(
+        "--expect",
+        type=Path,
+        help="fail only if the --json report differs from this file",
+    )
     parser.add_argument(
         "--json", action="store_true", help="print the complete comparison matrix"
     )
@@ -656,12 +727,33 @@ def main():
     )
     args = parser.parse_args()
     golden = decode(GOLDEN.read_bytes())
+    if args.record:
+        saved = {}
+        for profile in ("core", "full"):
+            with fixture() as (home, env, api):
+                saved[profile] = record(
+                    args.reference.resolve(), profile, home, env, api
+                )
+        text = json.dumps(saved, sort_keys=True).encode()
+        args.candidate.write_bytes(gzip.compress(text, mtime=0))
+        return 0
     reports = {
         p: inspect_pair(
             args.reference.resolve(), args.candidate.resolve(), p, golden, args.writes
         )
         for p in ("core", "full")
     }
+    if args.expect:
+        expected = json.loads(args.expect.read_text())
+        changed = [
+            f"{profile} {group} {name}: {expected[profile]['matrix'][group].get(name)} -> {status}"
+            for profile, report in reports.items()
+            for group, rows in report["matrix"].items()
+            for name, status in rows.items()
+            if expected[profile]["matrix"][group].get(name) != status
+        ]
+        print("\n".join(changed) or "Same as expected")
+        return int(reports != expected)
     if args.json:
         print(json.dumps(reports, indent=2))
     else:

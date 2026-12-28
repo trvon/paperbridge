@@ -1,8 +1,12 @@
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
+#include <future>
 #include <iomanip>
 #include <sstream>
 #include <paperbridge/app/discovery.hpp>
+#include <paperbridge/app/policy.hpp>
 #include <paperbridge/app/providers.hpp>
 
 namespace paperbridge {
@@ -110,7 +114,9 @@ Json citation(const Json& work, const std::string& doi) {
     put(result, "container_title", venue);
     put(result, "journal", venue);
     const auto type = field(work, "type");
-    if (type == "proceedings-article" || type == "book-chapter")
+    if (type == "proceedings-article" || type == "book-chapter" || type == "book-section" ||
+        type == "book-part" || type == "reference-entry" || type == "proceedings" ||
+        type == "edited-book")
         put(result, "booktitle", venue);
     for (auto key : {"published-print", "published-online", "issued"}) {
         auto year = date(work, key);
@@ -154,6 +160,51 @@ Outcome<Json> crossrefCitation(const Json& work) try {
     return std::unexpected(malformed);
 }
 
+namespace {
+std::string webLink(const Json& place, const char* name) {
+    auto link = place.is_object() ? field(place, name) : std::string{};
+    return link.starts_with("https://") || link.starts_with("http://") ? link : std::string{};
+}
+
+OpenCopy unpaywallCopy(const std::string& doi, const ProviderBudget& budget) try {
+    const bool fixture = std::getenv("PAPERBRIDGE_PROVIDER_FIXTURE_PORT") != nullptr;
+    const auto email = providerCredential("unpaywall_email", fixture);
+    if (!email || email->empty())
+        return {};
+    const auto work =
+        providerJson(Provider::Unpaywall,
+                     "/" + encodeComponent(doi) + "?email=" + encodeComponent(*email), budget);
+    if (!work || normalizedDoi(field(*work, "doi")) != doi)
+        return {};
+    auto places = work->value("oa_locations", Json::array());
+    places.insert(places.begin(), work->value("best_oa_location", Json()));
+    for (const auto& place : places)
+        if (auto link = webLink(place, "url_for_pdf"); !link.empty())
+            return {std::move(link), field(place, "license")};
+    return {};
+} catch (const Json::exception&) {
+    return {};
+}
+} // namespace
+
+std::string openAccessPdf(const std::string& doi, ProviderBudget budget) {
+    return unpaywallCopy(doi, budget).url;
+}
+
+OpenCopy openAccessCopy(const std::string& doi, ProviderBudget budget) try {
+    if (auto copy = unpaywallCopy(doi, budget); !copy.url.empty())
+        return copy;
+    const auto work =
+        providerJson(Provider::OpenAlex, "/works/https://doi.org/" + encodeComponent(doi), budget);
+    if (!work || normalizedDoi(field(*work, "doi")) != doi)
+        return {};
+    const auto place = work->value("best_oa_location", Json());
+    auto link = webLink(place, "pdf_url");
+    return link.empty() ? OpenCopy{} : OpenCopy{std::move(link), field(place, "license")};
+} catch (const Json::exception&) {
+    return {};
+}
+
 Outcome<Json> resolveDoi(const std::string& input, ProviderBudget budget,
                          std::string* arxivHint) try {
     auto doi = input.size() <= 2048 ? normalizedDoi(input) : std::string{};
@@ -176,6 +227,7 @@ Outcome<Json> resolveDoi(const std::string& input, ProviderBudget budget,
     if (retracted)
         return result;
     budget.deadline = std::min(budget.deadline, Clock::now() + std::chrono::milliseconds(2500));
+    auto open = std::async(std::launch::async, [&] { return openAccessPdf(doi, budget); });
     auto check = providerJson(Provider::OpenAlex, "/works/https://doi.org/" + encoded, budget);
     if (budget.stop.stop_requested())
         return std::unexpected(kCancelled);
@@ -194,6 +246,7 @@ Outcome<Json> resolveDoi(const std::string& input, ProviderBudget budget,
             result["openalex_only_retracted"] = true;
     } else if (check || std::string_view(check.error().code) != "not_found")
         result["notices_failed"] = {"openalex"};
+    put(result, "oa_pdf_url", open.get());
     return result;
 } catch (const Json::exception&) {
     return std::unexpected(malformed);

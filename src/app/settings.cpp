@@ -1,17 +1,16 @@
 #include <paperbridge/app/settings.hpp>
 
 #include "config_file.hpp"
+#include <paperbridge/app/platform.hpp>
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstdlib>
-#include <fcntl.h>
 #include <fstream>
 #include <iterator>
 #include <sstream>
-#include <unistd.h>
-#include <sys/file.h>
-#include <sys/stat.h>
+#include <thread>
 
 namespace paperbridge {
 namespace {
@@ -89,36 +88,15 @@ std::optional<std::string> edit(const std::string& text, const SettingChange& ch
     return next;
 }
 
-struct Handle {
-    int fd;
-    explicit Handle(int value) : fd(value) {}
-    Handle(const Handle&) = delete;
-    Handle& operator=(const Handle&) = delete;
-    ~Handle() {
-        if (fd >= 0)
-            close(fd);
+// Two commands at once must not lose a change.
+bool lockSettings(platform::DirectoryLock& lock) {
+    using enum platform::DirectoryLock::State;
+    for (int tries = 0; tries < 6000; ++tries) {
+        if (const auto state = lock.acquire(); state != Busy)
+            return state == Held;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-};
-
-// The file can hold keys, so only its owner may read it.
-bool replaceFile(const fs::path& file, std::string_view text) {
-    auto name = file.string() + ".XXXXXX";
-    Handle staged(mkstemp(name.data()));
-    if (staged.fd < 0)
-        return false;
-    bool ready = fchmod(staged.fd, 0600) == 0;
-    while (ready && !text.empty()) {
-        const auto n = write(staged.fd, text.data(), text.size());
-        if (n < 0 && errno == EINTR)
-            continue;
-        ready = n > 0;
-        if (ready)
-            text.remove_prefix(static_cast<std::size_t>(n));
-    }
-    ready = ready && fsync(staged.fd) == 0 && rename(name.c_str(), file.c_str()) == 0;
-    if (!ready)
-        unlink(name.c_str());
-    return ready;
+    return false;
 }
 } // namespace
 
@@ -128,6 +106,7 @@ std::span<const Setting> settings() {
         {"allow_zotero", Switch, "true", false},
         {"allow_writes", Switch, "false", false},
         {"allow_browser", Switch, "false", false},
+        {"update_check_enabled", Switch, "true", false},
         {"backend_mode", Choice, "cloud", false, {"cloud", "local", "hybrid"}},
         {"library_type", Choice, "user", false, {"user", "group"}},
         {"user_id", Number, nullptr, false},
@@ -136,15 +115,24 @@ std::span<const Setting> settings() {
         {"cloud_api_base", CloudBase, "https://api.zotero.org", false},
         {"local_api_base", LocalBase, "http://127.0.0.1:23119/api", false},
         {"paperseed_corpus_root", Path, nullptr, false},
+        {"paperseed_auto_download", Switch, "false", false},
+        {"paperseed_yams_enabled", Switch, "false", false},
         {"pdftotext", Path, nullptr, false},
         {"semantic_scholar_api_key", Text, nullptr, true},
         {"core_api_key", Text, nullptr, true},
         {"ads_api_token", Text, nullptr, true},
         {"scholarapi_key", Text, nullptr, true},
+        {"openalex_api_key", Text, nullptr, true},
+        {"ncbi_api_key", Text, nullptr, true},
+        {"unpaywall_email", Text, nullptr, true},
         {"institution_access_mode", Choice, "off", false, {"off", "fallback", "prefer"}},
         {"institution_resolver_url", Https, nullptr, true},
         {"institution_gateway_url", Https, nullptr, true},
         {"institution_access_url", Https, nullptr, true},
+        {"grobid_url", Service, nullptr, false},
+        {"grobid_auto_spawn", Switch, "false", false},
+        {"grobid_image", Text, "lfoppiano/grobid:0.8.1", false},
+        {"grobid_timeout_secs", Number, "120", false},
         {"grimmory_opds_url", Text, nullptr, true},
         {"grimmory_snapshot_dir", Path, nullptr, false}};
     return all;
@@ -168,22 +156,15 @@ std::string overrideName(const Setting& setting) {
 fs::path configPath() {
     if (auto chosen = environmentPath("PAPERBRIDGE_CONFIG"); !chosen.empty())
         return chosen;
-    const auto home = environmentPath("HOME");
-    auto base = environmentPath("XDG_CONFIG_HOME");
-    if (!base.is_absolute()) {
-        if (!home.is_absolute())
-            return {};
-        base = home / ".config";
-    }
+    const auto base = platform::configBase();
+    if (base.empty())
+        return {};
     auto file = base / "paperbridge/config.toml";
-#ifdef __APPLE__
-    // Where earlier versions keep it on macOS.
     std::error_code error;
-    if (environmentPath("XDG_CONFIG_HOME").empty() && !fs::exists(file, error))
-        if (auto old = home / "Library/Application Support/paperbridge/config.toml";
-            fs::exists(old, error))
+    if (const auto earlier = platform::earlierBase();
+        !earlier.empty() && environmentPath("XDG_CONFIG_HOME").empty() && !fs::exists(file, error))
+        if (auto old = earlier / "paperbridge/config.toml"; fs::exists(old, error))
             return old;
-#endif
     return file;
 }
 
@@ -262,7 +243,9 @@ const char* valueProblem(const Setting& setting, const std::string& value) {
             return value.size() <= 18 && (value == "0" || value.front() != '0') &&
                            value.find_first_not_of("0123456789") == value.npos
                        ? nullptr
-                       : "Use a whole number. config init finds your user ID.";
+                   : setting.name.ends_with("_id")
+                       ? "Use a whole number. config init finds your user ID."
+                       : "Use a whole number.";
         case Choice:
             if (std::ranges::contains(setting.choices, value))
                 return nullptr;
@@ -270,7 +253,7 @@ const char* valueProblem(const Setting& setting, const std::string& value) {
                    : setting.name == "library_type" ? "Use user or group."
                                                     : "Use off, fallback or prefer.";
         case Path:
-            return value.front() == '/' ? nullptr : "Use an absolute path.";
+            return fs::path(value).is_absolute() ? nullptr : "Use an absolute path.";
         case Key:
             return isZoteroKey(value) ? nullptr : "This is not a Zotero API key.";
         case Https:
@@ -279,7 +262,18 @@ const char* valueProblem(const Setting& setting, const std::string& value) {
         case CloudBase:
         case LocalBase:
             return zoteroBaseProblem(value, setting.kind == CloudBase);
+        case Service:
+            return isServiceAddress(value)
+                       ? nullptr
+                       : "Use an address such as http://127.0.0.1:8070, without "
+                         "a user name.";
         case Text:
+            // Docker must not take the name of an image for an option.
+            if (setting.name == "grobid_image" &&
+                (value.front() == '-' ||
+                 value.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                                         "0123456789._:/@-") != value.npos))
+                return "Use the name of a Docker image.";
             return nullptr;
     }
     return nullptr;
@@ -306,9 +300,8 @@ Outcome<void> saveSettings(const std::vector<SettingChange>& changes) {
             file = fs::weakly_canonical(file);
         const auto directory = fs::absolute(file).parent_path();
         fs::create_directories(directory);
-        // Two commands at once must not lose a change.
-        const Handle lock(open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-        if (lock.fd < 0 || flock(lock.fd, LOCK_EX) != 0)
+        platform::DirectoryLock lock(directory);
+        if (!lockSettings(lock))
             return std::unexpected(unwritable);
         std::string text;
         if (fs::exists(file)) {
@@ -323,7 +316,9 @@ Outcome<void> saveSettings(const std::vector<SettingChange>& changes) {
                 return std::unexpected(unchanged);
             text = std::move(*next);
         }
-        if (!replaceFile(file, text) || fsync(lock.fd) != 0)
+        // The file can hold keys, so only its owner may read it.
+        platform::StagedFile staged(directory, "config.toml.", text);
+        if (!staged.replace(file) || !platform::syncDirectory(directory))
             return std::unexpected(unwritable);
         return {};
     } catch (const toml::parse_error&) {
@@ -354,12 +349,17 @@ const char* zoteroBaseProblem(std::string_view base, bool cloud) {
     return nullptr;
 }
 
-bool isHttpsEndpoint(std::string_view url) {
-    if (!url.starts_with("https://"))
+bool isServiceAddress(std::string_view url) {
+    const auto start = url.starts_with("https://") ? 8uz : url.starts_with("http://") ? 7uz : 0uz;
+    if (!start)
         return false;
-    const auto authority = url.substr(0, url.find_first_of("/?#", 8));
-    return authority.size() > 8 && !authority.contains('@') &&
+    const auto authority = url.substr(0, url.find_first_of("/?#", start));
+    return authority.size() > start && !authority.contains('@') &&
            url.find_first_of(" \\\r\n\t") == url.npos;
+}
+
+bool isHttpsEndpoint(std::string_view url) {
+    return url.starts_with("https://") && isServiceAddress(url);
 }
 
 bool isZoteroKey(std::string_view key) {

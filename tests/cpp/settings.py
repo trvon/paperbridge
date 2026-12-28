@@ -21,7 +21,7 @@ SECRET = secrets.token_hex(12)
 # The comments, the unknown setting and the table must survive every change.
 FILE = """# Mine é🐟
 allow_browser = false  # keep é
-grobid_image = "é🐟" # not read
+hf_token = "é🐟" # not read
 
 backend_mode = 'local' # é
 [other]
@@ -101,9 +101,13 @@ class Settings(unittest.TestCase):
         self.assertTrue(self.allowed("library"))
         self.config("set", "paperseed_corpus_root", str(self.home / "none"))
         self.assertEqual(self.config("check")["problems"], [])
-        self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
+        if os.name == "posix":
+            self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
         self.assertEqual(
-            [entry.name for entry in self.file.parent.iterdir()], ["config.toml"]
+            # Windows locks a file, which stays.
+            {entry.name for entry in self.file.parent.iterdir()}
+            - {".paperbridge.lock"},
+            {"config.toml"},
         )
 
     def test_a_change_keeps_the_rest_of_the_file(self):
@@ -142,8 +146,11 @@ class Settings(unittest.TestCase):
     def test_changes_at_the_same_time_are_all_kept(self):
         names = ["core_api_key", "ads_api_token", "scholarapi_key", "pdftotext"]
         with ThreadPoolExecutor(4) as pool:
-            list(pool.map(lambda name: self.config("set", name, "/x"), names))
-        self.assertEqual(sorted(self.file.read_text().split()[::3]), sorted(names))
+            list(pool.map(lambda name: self.config("set", name, str(self.home)), names))
+        self.assertEqual(
+            sorted([line.split()[0] for line in self.file.read_text().splitlines()]),
+            sorted(names),
+        )
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS keeps an older location")
     def test_the_file_in_use_is_the_one_changed(self):
@@ -171,7 +178,12 @@ class Settings(unittest.TestCase):
             ("institution_gateway_url", "http://example.org/login"),
             ("core_api_key", "a\nb"),
             ("core_api_key", ""),
-            ("grobid_image", "x"),
+            ("hf_token", "x"),
+            ("grobid_url", "localhost:8070"),
+            ("grobid_url", "http://me@host:8070"),
+            ("grobid_image", "-v/:/x"),
+            ("grobid_image", "a b"),
+            ("grobid_timeout_secs", "soon"),
         ):
             with self.subTest(name=name, value=value):
                 self.config("set", name, value, code=2)
@@ -203,10 +215,10 @@ class Settings(unittest.TestCase):
         result = self.config("check")
         self.assertTrue(result["valid"])
         self.assertIn("config init", result["notes"][0])
-        self.write('allow_writes = "true"\nuser_id = "5"\ngrobid_url = "x"\n')
+        self.write('allow_writes = "true"\nuser_id = "5"\nhf_token = "x"\n')
         result = self.config("check", code=1)
         self.assertEqual(len(result["problems"]), 2)
-        self.assertIn("grobid_url", result["notes"][0])
+        self.assertIn("hf_token", result["notes"][0])
         self.write(f'api_key = "{SECRET}"\n')
         self.file.chmod(0o644)
         result = self.config("check", code=1)

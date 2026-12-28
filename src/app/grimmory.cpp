@@ -1,21 +1,19 @@
 #include <paperbridge/app/grimmory.hpp>
+#include <paperbridge/app/platform.hpp>
 
 #include <nlohmann/json.hpp>
 #include <blake3.h>
 #include <pugixml.hpp>
-#include <unistd.h>
 #include "transfer.hpp"
 
 #include <algorithm>
 #include <array>
-#include <cerrno>
 #include <charconv>
 #include <cstdlib>
 #include <fstream>
 #include <memory>
 #include <string_view>
 #include <variant>
-#include <sys/stat.h>
 
 namespace paperbridge {
 namespace {
@@ -149,8 +147,8 @@ Outcome<Response> fetch(const GrimmoryPolicy& policy,
     const auto* search = std::get_if<SearchRequest>(&operation);
     auto deadline =
         search ? search->deadline : std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    const auto transfer =
-        RoutedRequest("grimmory").send(handle, search ? search->stop : std::stop_token{}, deadline);
+    const auto transfer = RoutedRequest("grimmory").send(
+        handle, search ? search->stop : std::stop_token{}, deadline, {}, endpoint);
     if (search && search->stop.stop_requested())
         return std::unexpected(kCancelled);
     if (transfer == CURLE_OPERATION_TIMEDOUT)
@@ -247,19 +245,8 @@ Outcome<CatalogPage> parseCatalog(const std::string& body, const std::string& ro
 bool saveSnapshot(const fs::path& directory, const CatalogBook& book) {
     const auto data =
         Json{{"hit_id", book.hitId}, {"title", book.title}, {"authors", book.authors}}.dump();
-    auto temporary = (directory / ".book-XXXXXX").string();
-    const auto destination = directory / (book.hitId.substr(kPrefix.size()) + ".json");
-    const int fd = mkstemp(temporary.data());
-    if (fd < 0) {
-        return false;
-    }
-    const auto written = write(fd, data.data(), data.size());
-    if (close(fd) == 0 && written == static_cast<ssize_t>(data.size()) &&
-        std::rename(temporary.c_str(), destination.c_str()) == 0) {
-        return true;
-    }
-    std::remove(temporary.c_str());
-    return false;
+    return platform::StagedFile(directory, ".book-", data)
+        .replace(directory / (book.hitId.substr(kPrefix.size()) + ".json"));
 }
 } // namespace
 
@@ -272,10 +259,10 @@ Outcome<std::size_t> downloadGrimmory(const GrimmoryPolicy& policy, std::string_
     }
     constexpr Failure exists{"output_exists", "Choose a new --output path."};
     constexpr Failure io{"output_error", "Check the output directory, permissions and free space."};
-    struct stat info{};
-    if (lstat(destination.c_str(), &info) == 0)
+    std::error_code error;
+    if (const auto status = fs::symlink_status(destination, error); fs::exists(status))
         return std::unexpected(exists);
-    if (errno != ENOENT)
+    else if (status.type() != fs::file_type::not_found)
         return std::unexpected(io);
     auto response = fetch(policy, Acquisition{id, limit});
     if (!response)
@@ -283,17 +270,18 @@ Outcome<std::size_t> downloadGrimmory(const GrimmoryPolicy& policy, std::string_
     const auto& data = response->data;
 
     // Publish a complete private file without replacing a concurrently created destination.
-    auto tmp = (destination.parent_path() / ".paperbridge-XXXXXX").string();
-    const int fd = mkstemp(tmp.data());
-    if (fd < 0)
-        return std::unexpected(io);
-    const auto n = write(fd, data.data(), data.size());
-    const bool complete = close(fd) == 0 && n == static_cast<ssize_t>(data.size());
-    const bool published = complete && link(tmp.c_str(), destination.c_str()) == 0;
-    const bool conflict = complete && !published && errno == EEXIST;
-    unlink(tmp.c_str());
-    if (!published)
-        return std::unexpected(conflict ? exists : io);
+    using enum platform::StagedFile::Created;
+    auto directory = destination.parent_path();
+    if (directory.empty())
+        directory = ".";
+    switch (platform::StagedFile(directory, ".paperbridge-", data).create(destination)) {
+        case Exists:
+            return std::unexpected(exists);
+        case No:
+            return std::unexpected(io);
+        case Yes:
+            break;
+    }
     return data.size();
 }
 

@@ -1,17 +1,17 @@
+#include <nlohmann/json.hpp>
 #include "config.hpp"
 #include "console.hpp"
+#include <CLI/CLI.hpp>
 #include <paperbridge/app/corpus.hpp>
 #include <paperbridge/app/library.hpp>
+#include <paperbridge/app/platform.hpp>
 #include <paperbridge/app/policy.hpp>
 #include <paperbridge/app/settings.hpp>
 
-#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <iterator>
-#include <termios.h>
-#include <unistd.h>
 
 namespace paperbridge {
 namespace {
@@ -30,36 +30,6 @@ Outcome<std::string> readSecret(const std::string& name) {
     while (text.ends_with('\n') || text.ends_with('\r') || text.ends_with(' '))
         text.pop_back();
     return text;
-}
-
-// Reads one line from the terminal without showing it. Nothing if it is cancelled. Ctrl-C arrives
-// as a character here, so the terminal always gets its settings back.
-std::optional<std::string> askHidden(std::string_view prompt) {
-    termios before{};
-    if (tcgetattr(STDIN_FILENO, &before) != 0)
-        return std::nullopt;
-    auto quiet = before;
-    quiet.c_lflag &= ~static_cast<tcflag_t>(ECHO | ICANON | ISIG);
-    // Before the prompt: a key pasted at once must be neither shown nor lost.
-    tcsetattr(STDIN_FILENO, TCSAFLUSH, &quiet);
-    std::cerr << prompt;
-    std::optional<std::string> line{""};
-    for (char c = 0; line;) {
-        const auto count = read(STDIN_FILENO, &c, 1);
-        if (count < 0 && errno == EINTR)
-            continue;
-        if (count <= 0 || c == 3 || c == 4)
-            line.reset();
-        else if (c == '\n' || c == '\r')
-            break;
-        else if (c != 8 && c != 127)
-            *line += c;
-        else if (!line->empty())
-            line->pop_back();
-    }
-    tcsetattr(STDIN_FILENO, TCSAFLUSH, &before);
-    std::cerr << '\n';
-    return line;
 }
 
 int save(const std::vector<SettingChange>& changes, bool json) {
@@ -154,9 +124,9 @@ int Config::init(bool json) {
         key = std::move(*read);
     } else if (saved->value && !saved->value->empty())
         key = *saved->value;
-    else if (isatty(STDIN_FILENO)) {
-        auto line =
-            askHidden("Create a key at https://www.zotero.org/settings/keys/new\nAPI key: ");
+    else if (platform::terminal(0)) {
+        auto line = platform::askHidden(
+            "Create a key at https://www.zotero.org/settings/keys/new\nAPI key: ");
         if (!line)
             return console::report(kCancelled, json);
         key = std::move(*line);

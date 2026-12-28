@@ -1,3 +1,4 @@
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <chrono>
 #include <future>
@@ -10,9 +11,9 @@
 #include <paperbridge/app/document.hpp>
 #include <paperbridge/app/import.hpp>
 #include <paperbridge/app/pdf.hpp>
+#include <paperbridge/app/platform.hpp>
 #include <paperbridge/app/research.hpp>
 #include <paperbridge/app/vox.hpp>
-#include <sys/stat.h>
 
 namespace paperbridge {
 using Json = nlohmann::json;
@@ -320,49 +321,24 @@ Outcome<Json> openSnapshot(const OpenRequest& request) {
 }
 
 namespace {
-// Tells whether a file is still the one that was read. Every writer renames a new file into place
-// or changes the times.
-struct Stamp {
-    dev_t device = 0;
-    ino_t node = 0;
-    off_t size = 0;
-    std::chrono::nanoseconds modified{}, changed{};
-    bool operator==(const Stamp&) const = default;
-
-    static std::optional<Stamp> of(const fs::path& file) {
-        struct stat info{};
-        if (lstat(file.c_str(), &info) != 0)
-            return std::nullopt;
-#ifdef __APPLE__
-        const auto &modified = info.st_mtimespec, &changed = info.st_ctimespec;
-#else
-        const auto &modified = info.st_mtim, &changed = info.st_ctim;
-#endif
-        auto time = [](const timespec& value) {
-            return std::chrono::seconds(value.tv_sec) + std::chrono::nanoseconds(value.tv_nsec);
-        };
-        return Stamp{info.st_dev, info.st_ino, info.st_size, time(modified), time(changed)};
-    }
-    // Two writes in one tick of the file system's clock look the same, so a fresh file is read
-    // again.
-    [[nodiscard]] bool settled() const {
-        const auto now = std::chrono::system_clock::now().time_since_epoch();
-        return now - std::max(modified, changed) > std::chrono::seconds(2);
-    }
-};
+// Two writes in one tick of the file system's clock look the same, so a fresh file is read again.
+bool settled(const platform::FileStamp& stamp) {
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    return now - std::max(stamp.modified, stamp.changed) > std::chrono::seconds(2);
+}
 } // namespace
 
 Outcome<Catalog> loadCatalog(const fs::path& root, std::size_t* damaged) {
     static std::mutex mutex;
     static struct {
         fs::path file;
-        Stamp stamp;
+        platform::FileStamp stamp;
         Catalog rows;
         std::size_t damaged = 0;
     } last;
     const auto file = root / "corpus.json";
     const std::scoped_lock lock(mutex);
-    const auto stamp = Stamp::of(file);
+    const auto stamp = platform::fileStamp(file);
     if (!last.rows || !stamp || last.file != file || last.stamp != *stamp) {
         last.rows.reset();
         auto manifest = loadFile(file);
@@ -376,7 +352,7 @@ Outcome<Catalog> loadCatalog(const fs::path& root, std::size_t* damaged) {
         auto loaded = std::make_shared<const Json>(std::move(catalog.at("papers")));
         if (damaged)
             *damaged = left;
-        if (stamp && stamp->settled() && Stamp::of(file) == stamp)
+        if (stamp && settled(*stamp) && platform::fileStamp(file) == stamp)
             last = {file, *stamp, loaded, left};
         return loaded;
     }
@@ -436,6 +412,7 @@ Outcome<std::vector<CachedPaper>> cachedPapers(const fs::path& root, std::stop_t
              paper.contains("file") ? paper.at("file").value("hash", "") : ""});
         // Optional fields come from an external writer. Ignore unexpected shapes.
         auto& row = papers.back();
+        row.yams = entry.contains("yams_hash") && entry.at("yams_hash").is_string();
         if (const auto names = metadata.find("authors");
             names != metadata.end() && names->is_array())
             for (const auto& author : *names)
@@ -463,7 +440,7 @@ Json cacheSummary(const CachedPaper& paper) {
     return {{"paper_id", paper.id},
             {"cached", true},
             {"has_full_text", paper.fullText},
-            {"yams_indexed", false}};
+            {"yams_indexed", paper.yams}};
 }
 
 bool web(std::string_view url) {
@@ -592,6 +569,7 @@ void finishPage(Json& page, SearchDetail detail) {
         return true;
     };
     for (auto& hit : page.at("hits")) {
+        hit.erase("oa_pdf_url");
         const bool title = shorten(hit.at("title"), 240);
         bool authors = false;
         if (hit.contains("authors")) {

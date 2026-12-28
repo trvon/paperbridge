@@ -116,6 +116,67 @@ class Papers(unittest.TestCase):
         (hit,) = self.call("papers", "search", "sediment", "--cache", "only")["hits"]
         self.assertEqual(hit["hit_id"], f"paperseed:{key}")
 
+    def test_search_log(self):
+        key = self.add()
+        log = self.home / "searches.jsonl"
+        words = ["papers", "search", "sediment", "--sources", "paperseed"]
+        page = self.call(*words, "--audit-jsonl", str(log), "--limit", "1")
+        self.call("papers", "search", "zebra", "--cache", "only", "--audit-jsonl", log)
+        first, second = map(json.loads, log.read_text().splitlines())
+        self.assertGreater(first.pop("timestamp_unix_ms"), 1_700_000_000_000)
+        self.assertEqual(first["hits"][0]["hit_id"], f"paperseed:{key}")
+        self.assertEqual(
+            first,
+            {
+                "schema_version": 1,
+                "query": "sediment",
+                "sources_requested": ["paperseed"],
+                "cache_mode": "auto",
+                "limit_per_source": 10,
+                "offset": 0,
+                "limit": 1,
+                "total_count": 1,
+                "returned_count": 1,
+                "has_more": False,
+                "diagnostics": page["diagnostics"],
+                "hits": page["hits"],
+            },
+        )
+        self.assertEqual((second["cache_mode"], second["hits"]), ("only", []))
+        for bad in ("notes.txt", "none/searches.jsonl"):
+            error = self.call(*words, "--audit-jsonl", bad, code=1)
+            self.assertEqual(error["error"], "audit_failed")
+        self.call(*words, "--log-yams", code=1)
+
+    def test_search_log_in_yams(self):
+        self.add()
+        tools = self.home / "bin"
+        tools.mkdir()
+        script = """#!/bin/sh
+            cp "$2" "$HOME/record"; echo "$2" > "$HOME/source"; shift 2
+            printf "%s\\n" "$@" > "$HOME/words"
+            [ -z "$PAPERBRIDGE_CORE_API_KEY" ] && [ ! -e "$HOME/broken" ]"""
+        (tools / "yams").write_text(script)
+        (tools / "yams").chmod(0o755)
+        path = f"{tools}:/usr/bin:/bin"
+        query = "sediment, 'and' $(x)"
+        words = ["papers", "search", query, "--cache", "only", "--log-yams"]
+        self.call(*words, PATH=path, PAPERBRIDGE_CORE_API_KEY="k")
+        record = json.loads((self.home / "record").read_text())
+        self.assertEqual(record["query"], query)
+        said = (self.home / "words").read_text().splitlines()
+        name = f"paperbridge/search-audit/{record['timestamp_unix_ms']}"
+        self.assertEqual(said[:2], ["--name", name + "-sediment-and-x.jsonl"])
+        self.assertIn("query=sediment 'and' $(x)", said)
+        self.assertIn("paperbridge,search-audit", said)
+        self.assertIn("application/x-ndjson", said)
+        # The copy for yams is not left behind.
+        self.assertFalse(Path((self.home / "source").read_text().strip()).exists())
+        (self.home / "broken").touch()
+        error = self.call(*words, PATH=path, code=1)
+        self.assertEqual(error["error"], "yams_unavailable")
+        self.assertEqual(error["try"], ["yams doctor"])
+
     def test_search_describes_each_paper(self):
         abstract = "<h4>Aim</h4>Mean flow\n  was p < 0.05\u00e9 in   spring."
         extra = {
@@ -317,7 +378,7 @@ class Papers(unittest.TestCase):
         one = self.run_cli("papers", "export", "10.1234/river").stdout
         self.assertTrue(one.startswith("@article{101234"), one)
         for line in (
-            r"  title = {River \{Deltas\} \& Co},",
+            r"  title = {{River \{Deltas\} \& Co}},",
             "  author = {Ada Lo and Survey Group},",
             "  journal = {J. Geo},",
         ):
@@ -488,6 +549,21 @@ class Papers(unittest.TestCase):
                 "PAPERBRIDGE_LOOPBACK_FIXTURE_KEY": "fixture",
                 "PAPERBRIDGE_CLOUD_API_BASE": api.base,
             }
+            self.call("status", **env)
+            self.assertEqual(api.calls, [])
+            library = self.call("status", "--online", **env)["permissions"]["library"]
+            self.assertEqual(
+                library, {"allowed": True, "mode": "cloud", "answers": True}
+            )
+            closed = env | {"PAPERBRIDGE_CLOUD_API_BASE": "http://127.0.0.1:1"}
+            library = self.call("status", "--online", **closed)["permissions"][
+                "library"
+            ]
+            self.assertFalse(library["answers"])
+            self.assertIn(
+                "Zotero library: on, but: " + library["problem"],
+                self.run_cli("status", "--online", **closed).stdout,
+            )
             page = self.call("library", "search", "river", "--limit", "1", **env)
             self.assertEqual([h["key"] for h in page["hits"]], ["ABCD2345"])
             self.assertEqual(page["next_offset"], 1)
@@ -520,7 +596,7 @@ class Papers(unittest.TestCase):
 
     def test_guide(self):
         guide = self.run_cli("skill").stdout
-        self.assertEqual(guide, (ROOT / "docs/skill-next.md").read_text())
+        self.assertEqual(guide, (ROOT / "docs/skill.md").read_text())
         lines = [ln for ln in guide.splitlines() if ln.startswith("paperbridge ")]
         self.assertGreater(len(lines), 30)
         for line in lines:

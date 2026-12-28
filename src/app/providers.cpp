@@ -1,3 +1,4 @@
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
@@ -28,6 +29,9 @@ constexpr ProviderAdapter registry[] = {
      "ads_api_token"},
     {Provider::ScholarApi, "scholarapi", "https://scholarapi.net/api/v1", keyedWindow,
      ProviderAuth::ApiKey, "scholarapi_key"}};
+constexpr ProviderAdapter unpaywall{Provider::Unpaywall, "unpaywall",
+                                    "https://api.unpaywall.org/v2", nullptr};
+constexpr ProviderAdapter npm{Provider::Npm, "npm", "https://registry.npmjs.org", nullptr};
 constexpr Failure disabled{"provider_disabled",
                            "Set allow_providers = true in config.toml to use external sources."};
 constexpr Failure unavailable{"provider_unavailable", "Provider request failed. Retry later."};
@@ -51,6 +55,8 @@ Outcome<std::string> origin(Provider source) {
 struct Response {
     std::string body;
     size_t limit;
+    CURL* handle = nullptr;
+    bool reserved = false;
     bool overflow = false;
 };
 size_t receive(char* bytes, size_t size, size_t count, void* context) noexcept {
@@ -61,6 +67,14 @@ size_t receive(char* bytes, size_t size, size_t count, void* context) noexcept {
         return 0;
     }
     try {
+        if (!response.reserved && response.handle) {
+            response.reserved = true;
+            curl_off_t cl = -1;
+            if (curl_easy_getinfo(response.handle, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &cl) ==
+                    CURLE_OK &&
+                cl > 0)
+                body.reserve(std::min<std::size_t>(static_cast<std::size_t>(cl), response.limit));
+        }
         body.append(bytes, count);
         return count;
     } catch (...) {
@@ -78,6 +92,10 @@ std::span<const ProviderAdapter> providerAdapters() {
     return registry;
 }
 const ProviderAdapter& adapter(Provider source) {
+    if (source == Provider::Unpaywall)
+        return unpaywall;
+    if (source == Provider::Npm)
+        return npm;
     auto found = std::ranges::find(registry, source, &ProviderAdapter::source);
     if (found == std::end(registry))
         throw std::logic_error("Unregistered provider");
@@ -111,6 +129,7 @@ std::optional<Provider> providerByName(std::string_view name) {
 std::string encodeComponent(std::string_view value) {
     constexpr char digits[] = "0123456789ABCDEF";
     std::string result;
+    result.reserve(value.size());
     for (unsigned char c : value) {
         if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
             c == '-' || c == '_' || c == '.' || c == '~')
@@ -125,6 +144,44 @@ std::string encodeComponent(std::string_view value) {
 }
 
 namespace {
+// Settings that some services take in the address. All are optional.
+Outcome<std::string> identified(Provider source, std::string path, bool fixture,
+                                std::string& credential) {
+    auto add = [&](const char* parameter, const char* field) -> Outcome<std::string> {
+        auto value = providerCredential(field, fixture);
+        if (!value)
+            return std::unexpected(Failure{"invalid_configuration", value.error()});
+        if (!value->empty())
+            path += (path.contains('?') ? "&" : "?") + std::string(parameter) + "=" +
+                    encodeComponent(*value);
+        return std::move(*value);
+    };
+    if (source == Provider::OpenAlex || source == Provider::Pubmed) {
+        auto key = add("api_key", source == Provider::Pubmed ? "ncbi_api_key" : "openalex_api_key");
+        if (!key)
+            return key;
+        credential = std::move(*key);
+    }
+    if (source == Provider::OpenAlex)
+        if (auto email = add("mailto", "unpaywall_email"); !email)
+            return email;
+    return path;
+}
+
+Outcome<std::string> providerKey(Provider source, const std::string& base) {
+    auto key =
+        providerCredential(adapter(source).credential, base.starts_with("http://127.0.0.1:"));
+    if (!key)
+        return std::unexpected(Failure{"invalid_configuration", key.error()});
+    if (key->empty())
+        return std::unexpected(Failure{"missing_api_key", "Configure a key for this provider."});
+    if (key->size() > 512 ||
+        !std::ranges::all_of(*key, [](unsigned char c) { return c >= 33 && c <= 126; }))
+        return std::unexpected(
+            Failure{"invalid_api_key", "Check the selected provider credential."});
+    return std::move(*key);
+}
+
 Outcome<std::string> fetch(Provider source, const std::string& path, ProviderBudget budget,
                            const std::string& post, std::string& credential, bool pdf = false) {
     auto base = origin(source);
@@ -138,16 +195,9 @@ Outcome<std::string> fetch(Provider source, const std::string& path, ProviderBud
     std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(nullptr,
                                                                         curl_slist_free_all);
     if (entry.auth != ProviderAuth::None) {
-        auto key = providerCredential(entry.credential, base->starts_with("http://127.0.0.1:"));
+        auto key = providerKey(source, *base);
         if (!key)
-            return std::unexpected(Failure{"invalid_configuration", key.error()});
-        if (key->empty())
-            return std::unexpected(
-                Failure{"missing_api_key", "Configure a key for this provider."});
-        if (key->size() > 512 ||
-            !std::ranges::all_of(*key, [](unsigned char c) { return c >= 33 && c <= 126; }))
-            return std::unexpected(
-                Failure{"invalid_api_key", "Check the selected provider credential."});
+            return std::unexpected(key.error());
         credential = std::move(*key);
         auto prefix = entry.auth == ProviderAuth::Bearer ? "Authorization: Bearer " : "X-API-Key: ";
         headers.reset(curl_slist_append(nullptr, (prefix + credential).c_str()));
@@ -157,14 +207,17 @@ Outcome<std::string> fetch(Provider source, const std::string& path, ProviderBud
     if (!post.empty() && (source != Provider::Core || path != "/search/works" || !headers ||
                           !curl_slist_append(headers.get(), "Content-Type: application/json")))
         return std::unexpected(invalid);
+    const auto full = identified(source, path, base->starts_with("http://127.0.0.1:"), credential);
+    if (!full)
+        return std::unexpected(full.error());
     auto ms = std::chrono::ceil<std::chrono::milliseconds>(budget.deadline - Clock::now()).count();
     if (ms <= 0)
         return std::unexpected(kTimeout);
-    Response response{{}, (pdf ? 64uz : 4uz) * 1024 * 1024};
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> client(curl_easy_init(), curl_easy_cleanup);
     auto* handle = client.get();
+    Response response{{}, (pdf ? 64uz : 4uz) * 1024 * 1024, handle};
     const auto url =
-        pdf && !base->starts_with("http://127.0.0.1:") ? "https://arxiv.org" + path : *base + path;
+        pdf && !base->starts_with("http://127.0.0.1:") ? "https://arxiv.org" + path : *base + *full;
     if (!handle || curl_easy_setopt(handle, CURLOPT_URL, url.c_str()) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers.get()) != CURLE_OK ||
         (!post.empty() && curl_easy_setopt(handle, CURLOPT_POSTFIELDS, post.c_str()) != CURLE_OK) ||
@@ -175,7 +228,7 @@ Outcome<std::string> fetch(Provider source, const std::string& path, ProviderBud
         curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, receive) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_WRITEDATA, &response) != CURLE_OK)
         return std::unexpected(unavailable);
-    auto status = RoutedRequest(entry.name).send(handle, budget.stop, budget.deadline);
+    auto status = RoutedRequest(entry.name).send(handle, budget.stop, budget.deadline, {}, url);
     if (budget.stop.stop_requested())
         return std::unexpected(kCancelled);
     if (status == CURLE_OPERATION_TIMEDOUT || Clock::now() >= budget.deadline)
@@ -193,6 +246,9 @@ Outcome<std::string> fetch(Provider source, const std::string& path, ProviderBud
     if (code == 429)
         return std::unexpected(
             Failure{"rate_limited", "Provider rate limit reached. Retry later."});
+    if (code == 400)
+        return std::unexpected(
+            Failure{"request_rejected", "The provider did not accept the request."});
     if (code != 200)
         return std::unexpected(unavailable);
     if (pdf) {
@@ -212,6 +268,17 @@ Outcome<std::string> arxivPdf(const std::string& id, ProviderBudget budget) {
         return std::unexpected(invalid);
     std::string unused;
     return fetch(Provider::Arxiv, "/pdf/" + id, budget, {}, unused, true);
+}
+
+Outcome<void> checkProviderKey(Provider source) {
+    const auto base = origin(source);
+    if (!base)
+        return std::unexpected(base.error());
+    if (adapter(source).auth == ProviderAuth::None)
+        return {};
+    if (const auto key = providerKey(source, *base); !key)
+        return std::unexpected(key.error());
+    return {};
 }
 
 Outcome<std::string> providerBody(Provider source, const std::string& path, ProviderBudget budget) {

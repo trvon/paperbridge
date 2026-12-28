@@ -6,6 +6,7 @@
 #include "fetch.hpp"
 #include "mcp.hpp"
 #include "skill.hpp"
+#include "update.hpp"
 #include <paperbridge/app/corpus.hpp>
 #include <paperbridge/app/discovery.hpp>
 #include <paperbridge/app/grimmory.hpp>
@@ -13,18 +14,22 @@
 #include <paperbridge/app/library.hpp>
 #include <paperbridge/app/open.hpp>
 #include <paperbridge/app/pdf.hpp>
+#include <paperbridge/app/platform.hpp>
 #include <paperbridge/app/policy.hpp>
 #include <paperbridge/app/providers.hpp>
 #include <paperbridge/app/records.hpp>
 #include <paperbridge/app/research.hpp>
+#include <paperbridge/app/yams.hpp>
 
 #include <nlohmann/json.hpp>
 #include <CLI/CLI.hpp>
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -106,7 +111,7 @@ void noteDamaged(Json& output, std::size_t count, bool json) {
                   << " in corpus.json. Add the paper's file again to repair it.\n";
 }
 
-int showStatus(const LocalPolicy& policy, bool corpusOnly, bool json) {
+int showStatus(const LocalPolicy& policy, bool corpusOnly, bool online, bool json) {
     const bool present = fs::exists(policy.corpus / "corpus.json");
     std::size_t count = 0, damaged = 0;
     if (present) {
@@ -147,6 +152,17 @@ int showStatus(const LocalPolicy& policy, bool corpusOnly, bool json) {
     }
     if (library)
         allowed["library"]["mode"] = library->mode;
+    std::string answer;
+    if (library && online) {
+        LibrarySession session;
+        const auto reply =
+            readLibrary(LibraryRead::Collections, {{"limit", 1}, {"offset", 0}},
+                        {session, {}, SearchRequest::Clock::now() + std::chrono::seconds(10)});
+        allowed["library"]["answers"] = reply.has_value();
+        if (!reply)
+            allowed["library"]["problem"] = reply.error().reason;
+        answer = reply ? ", and it answers" : std::string(", but: ") + reply.error().reason;
+    }
     const bool connect = !library && permitted(Permission::Library);
     if (connect)
         allowed["library"]["try"] = {"paperbridge config init"};
@@ -161,13 +177,14 @@ int showStatus(const LocalPolicy& policy, bool corpusOnly, bool json) {
     }
     std::cout << "Stored papers: " << count << '\n';
     for (const auto& [name, label, problem] : permissions)
-        std::cout << label << ": " << (problem ? std::string("off. ") + problem : "on") << '\n';
+        std::cout << label << ": " << (problem ? std::string("off. ") + problem : "on")
+                  << (std::string_view(name) == "library" ? answer : "") << '\n';
     if (connect)
         std::cout << "Connect Zotero with paperbridge config init.\n";
     return 0;
 }
 
-bool appendAudit(const fs::path& path, View view) {
+bool appendAudit(const fs::path& path, const Json& record) {
     if (path.extension() != ".jsonl") {
         return false;
     }
@@ -178,12 +195,65 @@ bool appendAudit(const fs::path& path, View view) {
         return false;
     }
     std::ofstream stream(path, std::ios::app);
-    stream << Json{{"operation", "open"},
-                   {"source", "paperseed"},
-                   {"view", view == View::Metadata ? "metadata" : "fulltext"}}
-           << '\n';
+    stream << record << '\n';
     stream.close();
     return stream.good();
+}
+constexpr Failure auditFailed{"audit_failed",
+                              "Use --audit-jsonl with a dedicated writable .jsonl file."};
+
+// Adds the record to the user's YAMS store. yams is an external program and optional.
+bool addToYams(const std::string& query, const Json& record) {
+    std::error_code error;
+    const platform::StagedFile file(fs::temp_directory_path(error), "paperbridge-search-",
+                                    record.dump() + '\n');
+    if (error || !file.ready())
+        return false;
+    // yams splits metadata at commas and rejects control characters.
+    std::string text, slug;
+    bool prevSpace = true;
+    for (const char c : query) {
+        const auto uc = static_cast<unsigned char>(c);
+        const bool badMeta = c == ',' || c == '=' || uc < ' ' || uc == 0x7f;
+        const bool isSpace = badMeta || c == ' ';
+        if (isSpace) {
+            if (!prevSpace && text.size() < 200) {
+                text += ' ';
+                prevSpace = true;
+            }
+        } else if (text.size() < 200) {
+            text += c;
+            prevSpace = false;
+        }
+        const bool word =
+            (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (slug.size() < 60 && (word || (!slug.empty() && slug.back() != '-')))
+            slug += word ? static_cast<char>(std::tolower(uc)) : '-';
+    }
+    while (text.ends_with(' '))
+        text.pop_back();
+    while (slug.ends_with('-'))
+        slug.pop_back();
+    if (slug.empty())
+        slug = "query";
+    const auto count = [&](const char* key) {
+        return std::string(key) + "=" + record.at(key).dump();
+    };
+    auto yams = platform::Program::start(
+        {"yams", "add", file.path().string(), "--name",
+         "paperbridge/search-audit/" + record.at("timestamp_unix_ms").dump() + "-" + slug +
+             ".jsonl",
+         "-t", "paperbridge,search-audit", "-m", "query=" + text, "-m", count("total_count"), "-m",
+         count("returned_count"), "--mime-type", "application/x-ndjson"});
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (yams && std::chrono::steady_clock::now() < end) {
+        if (const auto status = yams->ended())
+            return *status == 0;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (yams)
+        yams->terminate();
+    return false;
 }
 Outcome<std::string> readInput(const std::string& name) {
     // Follow a link that the user named, but keep its own name.
@@ -231,10 +301,15 @@ int addPaper(const LocalPolicy& policy, const Addition& input, bool setTitle, bo
     if (!imported)
         return report(imported.error(), json);
     // The paper is saved. A failed index only delays searching its text.
-    const bool indexed = indexStored(policy.corpus);
+    const bool indexed = indexStoredPaper(policy.corpus, imported->paper);
+    Json copied = Json::object();
+    copyToYams(policy.corpus, imported->paper.at("metadata").at("id").get<std::string>(), {},
+               copied);
     if (json) {
         if (!indexed)
             imported->paper["indexed"] = false;
+        if (copied.contains("yams_indexed"))
+            imported->paper["yams_indexed"] = copied.at("yams_indexed");
         std::cout << imported->paper << '\n';
         return 0;
     }
@@ -243,6 +318,8 @@ int addPaper(const LocalPolicy& policy, const Addition& input, bool setTitle, bo
               << saved.at("title").get<std::string>() << '\n';
     if (!indexed)
         std::cerr << "Saved, but its text is not searchable yet. Run papers reindex.\n";
+    if (!copied.value("yams_indexed", true))
+        std::cerr << "Saved, but not added to YAMS. Check yams doctor.\n";
     return 0;
 }
 
@@ -344,10 +421,13 @@ std::string unknownCommand(const CLI::App& app, const std::vector<std::string>& 
 } // namespace
 
 int main(int argc, char** argv) {
+    platform::prepareStreams();
     if (argc == 2 && std::string_view(argv[1]) == kPdfText)
         return writePdfText();
     CLI::App app{"Search, read and keep research papers."};
     app.name("paperbridge");
+    // Windows would read a value such as /x as an option.
+    app.allow_windows_style_options(false);
     bool json = false;
     app.add_flag("--json", json, "Emit JSON");
     app.set_version_flag("--version", "paperbridge " PAPERBRIDGE_VERSION);
@@ -368,8 +448,10 @@ int main(int argc, char** argv) {
                     "Permit explicit Grimmory searches without writing snapshots");
     auto* status =
         app.add_subcommand("status",
-                           "Show stored papers and what is allowed, without using the network")
+                           "Show stored papers and what is allowed. Offline without --online")
             ->fallthrough();
+    bool online = false;
+    status->add_flag("--online", online, "Also ask Zotero whether it answers");
     auto* guide = app.add_subcommand("skill", "Print the guide for agents")->fallthrough();
 
     auto* papers = group("papers", "Find, read and keep papers");
@@ -423,6 +505,11 @@ int main(int argc, char** argv) {
         ->check(CLI::IsMember({"compact", "full"}));
     search->add_option("--abstract-max-chars", abstractChars,
                        "Abstract length with --detail full (default 280; 0: no limit)");
+    std::string searchLog;
+    bool logYams = false;
+    search->add_option("--audit-jsonl", searchLog,
+                       "Append the query and this page of results to a dedicated .jsonl file");
+    search->add_flag("--log-yams", logYams, "Add the same record to your YAMS store (needs yams)");
 
     auto* open = command(papers, "open", "Read a paper: metadata, text, structure or a chapter");
     target(open, anyId);
@@ -504,6 +591,7 @@ int main(int argc, char** argv) {
     auto* corpusStatus = command(papers, "status", "Count stored papers");
 
     std::size_t citeLimit = 10, citeOffset = 0;
+    bool citeRefresh = false;
     std::string include;
     CLI::App* links[3];
     constexpr const char* directions[] = {"refs", "cited_by", "related"};
@@ -518,6 +606,8 @@ int main(int argc, char** argv) {
             ->add_option("--limit", citeLimit, "Page size (default 10)")
             ->check(CLI::Range(1, 25));
         links[n]->add_option("--offset", citeOffset, "Zero-based offset");
+        links[n]->add_flag("--refresh", citeRefresh,
+                           "Read the list again instead of the stored one");
         if (n < 2)
             links[n]
                 ->add_option("--include", include,
@@ -575,6 +665,7 @@ int main(int argc, char** argv) {
     Changes changes(app);
     Config config(app);
     const Browser browser(app);
+    const Update update(app);
     std::string shell;
     auto* completions = app.add_subcommand("completions", "Print a shell completion script");
     completions->add_option("SHELL", shell, "Shell to print it for")
@@ -634,6 +725,8 @@ int main(int argc, char** argv) {
     }
     if (const auto done = config.run(json))
         return *done;
+    if (const auto done = update.run(json))
+        return *done;
     if (const auto done = browser.run(json))
         return *done;
     if (*download) {
@@ -655,6 +748,35 @@ int main(int argc, char** argv) {
     query.deadline = SearchRequest::Clock::now() + std::chrono::milliseconds(timeoutMs);
     if (want.empty())
         want = {!selector.empty() ? "structure" : chapterOption->count() ? "chapter" : "metadata"};
+    auto finishSearch = [&](Outcome<Json> page, bool mixed, bool remote = false) {
+        if (page && (!searchLog.empty() || logYams)) {
+            const auto now = std::chrono::system_clock::now().time_since_epoch();
+            Json record = {{"schema_version", 1},
+                           {"timestamp_unix_ms",
+                            std::chrono::duration_cast<std::chrono::milliseconds>(now).count()},
+                           {"query", query.query},
+                           {"sources_requested", sources},
+                           {"cache_mode", cache.empty() ? "auto" : cache},
+                           {"limit_per_source", query.perSource},
+                           {"offset", query.offset},
+                           {"limit", query.limit},
+                           {"total_count", page->value("total_count", Json())},
+                           {"returned_count", page->at("hits").size()},
+                           {"has_more", page->value("has_more", false)},
+                           {"diagnostics", page->value("diagnostics", Json::object())},
+                           {"hits", page->at("hits")}};
+            if (!searchLog.empty() && !appendAudit(searchLog, record))
+                return report(auditFailed, json);
+            if (logYams && !addToYams(query.query, record))
+                return report({"yams_unavailable", "Could not add the search to YAMS. Check yams "
+                                                   "doctor, or use --audit-jsonl."},
+                              json);
+        }
+        const int status = printSearch(std::move(page), json, mixed, remote);
+        if (status == 0 && !json)
+            mentionUpdate();
+        return status;
+    };
     const bool grimmoryOnly = sources == std::vector<std::string>{"grimmory"};
     if ((*search && grimmoryOnly) || (*open && id.starts_with("grimmory:"))) {
         if (!cache.empty() || !root.empty() || window->count() || !audit.empty() || offset)
@@ -663,7 +785,7 @@ int main(int argc, char** argv) {
                           json);
         try {
             if (*search)
-                return printSearch(catalogSearch(query, Snapshots::Configured), json, false, true);
+                return finishSearch(catalogSearch(query, Snapshots::Configured), false, true);
             OpenRequest request{};
             request.hitId = id;
             request.view =
@@ -688,7 +810,7 @@ int main(int argc, char** argv) {
             return serveMcp(*policy, allowGrimmory,
                             profile == "full" ? McpProfile::Full : McpProfile::Core);
         if (*status || *corpusStatus)
-            return showStatus(*policy, corpusStatus->parsed(), json);
+            return showStatus(*policy, corpusStatus->parsed(), online, json);
         Tools tools(*policy, limitMs);
         auto show = [&](const Outcome<Json>& result) {
             if (!result)
@@ -767,7 +889,8 @@ int main(int argc, char** argv) {
             const bool fromStore = std::ranges::contains(sources, "paperseed");
             const bool local =
                 sources.size() < 2 &&
-                (cache == "only" ? sources.empty() || fromStore : fromStore && cache != "off");
+                (cache == "only" ? fromStore || (sources.empty() && !workspaceReady())
+                                 : fromStore && cache != "off");
             if (cache == "only" && std::ranges::any_of(sources, [](const std::string& name) {
                     return name != "paperseed" && name != "research";
                 }))
@@ -801,7 +924,14 @@ int main(int argc, char** argv) {
                     args["cache"] = cache;
                 page = tools.run("search_papers", args);
             }
-            return printSearch(std::move(page), json, !local);
+            const int shown = finishSearch(std::move(page), !local);
+            if (shown == 0)
+                tools.storeFound([](const Json& hit, const Outcome<std::string>& saved) {
+                    if (saved)
+                        std::cerr << "Stored paperseed:" << *saved << "  "
+                                  << oneLine(hit.at("title").get<std::string>()) << '\n';
+                });
+            return shown;
         }
         if (*open || *quote) {
             Json args = Json::object();
@@ -850,10 +980,19 @@ int main(int argc, char** argv) {
             if (!result)
                 return report(result.error(), json);
             const bool text = want == std::vector<std::string>{"fulltext"};
-            if (!audit.empty() && !appendAudit(audit, text ? View::Fulltext : View::Metadata))
-                return report(
-                    {"audit_failed", "Use --audit-jsonl with a dedicated writable .jsonl file."},
-                    json);
+            std::string auditSource = "paperseed";
+            if (result->contains("content_provenance") &&
+                result->at("content_provenance").is_object())
+                auditSource = result->at("content_provenance").value("retrieval", auditSource);
+            else if (result->contains("resolved") && result->at("resolved").is_object())
+                auditSource = result->at("resolved").value("source", auditSource);
+            std::string auditView;
+            for (const auto& v : want)
+                auditView += (auditView.empty() ? "" : ",") + v;
+            if (!audit.empty() && !appendAudit(audit, {{"operation", "open"},
+                                                       {"source", auditSource},
+                                                       {"view", auditView.empty() ? "metadata" : auditView}}))
+                return report(auditFailed, json);
             if (json || !text) {
                 const bool plain = !json && want == std::vector<std::string>{"metadata"};
                 console::print(plain ? result->at("metadata") : *result, json);
@@ -893,7 +1032,8 @@ int main(int argc, char** argv) {
             Json args = {{"direction", directions[n]},
                          {"hit_id", id},
                          {"limit", citeLimit},
-                         {"offset", citeOffset}};
+                         {"offset", citeOffset},
+                         {"refresh", citeRefresh}};
             if (auto row = findPaper(policy->corpus, id)) {
                 const auto& metadata = row->at("paper").at("metadata");
                 const auto text = [&](const char* field) {
@@ -904,10 +1044,7 @@ int main(int argc, char** argv) {
                     args["hit_id"] = "doi:" + doi;
                 else if (const auto arxiv = text("arxiv_id"); !arxiv.empty())
                     args["hit_id"] = "arxiv:" + arxiv;
-            } else if (const auto doi = normalizedDoi(id); !doi.empty())
-                args["hit_id"] = "doi:" + doi;
-            else if (const auto arxiv = arxivId(id); !arxiv.empty())
-                args["hit_id"] = "arxiv:" + arxiv;
+            }
             if (!include.empty())
                 args["include"] = Json::array({include});
             return show(tools.run("get_citations", args));

@@ -25,6 +25,8 @@ enum class OpenError {
 
 template <typename T> using Result = std::expected<T, OpenError>;
 
+struct ParsedPaper; // In grobid.hpp.
+
 // Request views expire when planning returns. The resulting plan owns its ID.
 struct OpenRequest {
     std::string_view hitId;
@@ -36,7 +38,7 @@ struct OpenRequest {
     bool includeMetadata = false;
     bool clampPastEnd = false;
     bool structure = false;
-    bool completeStructure = false;
+    bool completeStructure = false; // Ignores maxChars.
     std::string_view selector{};
     bool toc = false;
     bool chunks = false;
@@ -44,6 +46,9 @@ struct OpenRequest {
     bool retainText = true;
     std::optional<unsigned> chapter{};
     std::size_t chunkChars = 1200;
+    // What GROBID read, or why it could not. The caller owns both.
+    const ParsedPaper* parsed = nullptr;
+    const char* parserProblem = nullptr;
     std::chrono::steady_clock::time_point deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(6);
 };

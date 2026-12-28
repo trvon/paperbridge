@@ -1,10 +1,12 @@
 #pragma once
 #include <nlohmann/json.hpp>
 #include <chrono>
+#include <random>
 #include <stop_token>
 #include <string>
 #include <string_view>
 #include <paperbridge/app/outcome.hpp>
+#include <paperbridge/app/platform.hpp>
 
 namespace paperbridge {
 
@@ -25,7 +27,6 @@ public:
     DevTools() = default;
     DevTools(const DevTools&) = delete;
     DevTools& operator=(const DevTools&) = delete;
-    ~DevTools();
 
     [[nodiscard]] Outcome<void> connect(BrowserAddress address, std::stop_token stop,
                                         Time deadline);
@@ -34,16 +35,18 @@ public:
                                      std::stop_token stop, Time deadline);
 
 private:
-    [[nodiscard]] Outcome<void> ready(short event, std::stop_token stop, Time deadline) const;
+    [[nodiscard]] Outcome<void> ready(platform::Socket::Event event, std::stop_token stop,
+                                      Time deadline) const;
     [[nodiscard]] Outcome<void> send(std::string_view data, std::stop_token stop, Time deadline);
     [[nodiscard]] Outcome<void> fill(std::size_t size, std::stop_token stop, Time deadline);
     [[nodiscard]] Outcome<void> frame(int opcode, std::string_view data, std::stop_token stop,
                                       Time deadline);
     [[nodiscard]] Outcome<std::string> message(std::stop_token stop, Time deadline);
 
-    int fd_ = -1;
+    platform::Socket socket_;
     unsigned next_ = 0;
     std::string input_, partial_;
+    std::mt19937 rng_{std::random_device{}()};
 };
 
 } // namespace paperbridge

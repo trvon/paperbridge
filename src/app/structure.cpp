@@ -1,5 +1,9 @@
+#include <nlohmann/json.hpp>
 #include <algorithm>
+#include <charconv>
+#include <utility>
 #include <paperbridge/app/document.hpp>
+#include <paperbridge/app/grobid.hpp>
 #include <paperbridge/app/research.hpp>
 
 namespace paperbridge {
@@ -18,14 +22,20 @@ struct Budget {
     Json omitted = Json::array();
 
     std::string clip(std::string_view value, const std::string& path, bool snippet = false) {
+        if (request.completeStructure) {
+            auto start = readPage(value, 0, 1, request.stop);
+            if (!start)
+                throw unreadable();
+            total += start->totalChars;
+            used = total;
+            return std::string(value);
+        }
         auto remaining = request.maxChars - used;
         if (snippet)
             remaining = std::min(remaining, 80uz);
         auto page = readPage(value, 0, std::max(remaining, 1uz), request.stop);
         if (!page)
-            throw request.stop.stop_requested()
-                ? kCancelled
-                : Failure{"invalid_text", "Expected UTF-8 document text."};
+            throw unreadable();
         total += page->totalChars;
         auto count = std::min(remaining, page->returnedChars);
         used += count;
@@ -34,11 +44,48 @@ struct Budget {
         return count ? std::move(page->content) : std::string{};
     }
 
+    [[nodiscard]] Failure unreadable() const {
+        return request.stop.stop_requested()
+                   ? kCancelled
+                   : Failure{"invalid_text", "Expected UTF-8 document text."};
+    }
+
+    // A copy of the value with its texts clipped.
+    Json copy(const Json& value, const std::string& path) {
+        if (const auto* text = value.get_ptr<const std::string*>())
+            return clip(*text, path);
+        if (!value.is_structured())
+            return value;
+        Json out = value.is_array() ? Json::array() : Json::object();
+        size_t index = 0;
+        for (const auto& [name, part] : value.items()) {
+            if (request.stop.stop_requested())
+                throw kCancelled;
+            if (value.is_array())
+                out.push_back(copy(part, path + "[" + std::to_string(index++) + "]"));
+            else
+                out[name] = copy(part, path + "." + name);
+        }
+        return out;
+    }
+    // Counts the texts of a value that is left out.
+    void skip(const Json& value, const std::string& path) {
+        if (value.empty())
+            return;
+        const auto kept = std::exchange(used, request.maxChars);
+        auto names = std::move(omitted);
+        omitted = Json::array();
+        static_cast<void>(copy(value, path));
+        omitted = std::move(names);
+        omitted.push_back(path);
+        used = kept;
+    }
+
     Json section(const Section& s, const std::string& prefix, bool outline) {
         Json row = {{"heading", clip(s.heading, prefix + "heading")},
                     {"id", clip(s.id, prefix + "id")},
                     {"kind", clip(s.kind, prefix + "kind")},
-                    {"level", 1}};
+                    {"level", s.level}};
         auto before = total;
         row["text"] = clip(s.text, prefix + "text", outline);
         if (outline)
@@ -50,6 +97,11 @@ struct Budget {
 Outcome<void> stringPage(Json& result, std::string_view value, const OpenRequest& request) {
     const auto offset = std::min(value.size(), request.offset);
     auto page = readPage(value, offset, request.maxChars, request.stop);
+    if (page && request.completeStructure) {
+        page->content = value;
+        page->returnedChars = page->totalChars;
+        page->nextOffset.reset();
+    }
     if (!page) {
         if (page.error() == OpenError::Cancelled)
             return std::unexpected(kCancelled);
@@ -67,6 +119,39 @@ Outcome<void> stringPage(Json& result, std::string_view value, const OpenRequest
         {"truncated", offset != 0 || page->nextOffset.has_value()}};
     return {};
 }
+// Follows a path such as references[2].authors[0]. Null if nothing is there.
+const Json* walk(const Json& tree, std::string_view path) {
+    const auto* at = &tree;
+    while (!path.empty()) {
+        if (path.front() == '[') {
+            size_t index{};
+            const auto [end, error] =
+                std::from_chars(path.data() + 1, path.data() + path.size(), index);
+            if (error != std::errc{} || end == path.data() + path.size() || *end != ']' ||
+                !at->is_array() || index >= at->size())
+                return nullptr;
+            at = &at->at(index);
+            path.remove_prefix(end - path.data() + 1);
+        } else {
+            if (path.front() == '.')
+                path.remove_prefix(1);
+            const std::string name(path.substr(0, path.find_first_of(".[")));
+            if (name.empty() || !at->is_object() || !at->contains(name))
+                return nullptr;
+            at = &at->at(name);
+            path.remove_prefix(name.size());
+        }
+    }
+    return at;
+}
+
+Outcome<std::vector<Section>> parsedSections(const Json& tree) {
+    std::vector<Section> sections;
+    for (const auto& row : tree.at("sections"))
+        sections.push_back({row.at("heading"), row.at("id"), row.at("kind"),
+                            row.at("text").get_ref<const std::string&>(), row.at("level")});
+    return sections;
+}
 } // namespace
 
 Outcome<void> addStructure(Json& result, DocumentInfo info, std::string_view text,
@@ -76,7 +161,33 @@ Outcome<void> addStructure(Json& result, DocumentInfo info, std::string_view tex
         return std::unexpected(selection.error());
     if (request.stop.stop_requested())
         return std::unexpected(kCancelled);
-    result["structure_provenance"] = {{"origin", info.origin}, {"parser", "heuristic_fulltext"}};
+    const auto* parsed = request.parsed ? &request.parsed->tree : nullptr;
+    result["structure_provenance"] = {{"origin", info.origin},
+                                      {"parser", parsed ? "grobid" : "heuristic_fulltext"}};
+    Json source = {{"kind", parsed                  ? std::string_view("grobid")
+                            : request.parserProblem ? "grobid_unavailable"
+                                                    : info.origin}};
+    if (!parsed && request.parserProblem)
+        source["reason"] = request.parserProblem;
+    // What the paper says about itself comes first, then what the library knows.
+    Json merged;
+    if (parsed) {
+        merged = (info.fields && info.fields->is_object()) ? *info.fields : Json::object();
+        if (!merged.contains("title") || !merged.at("title").is_string())
+            merged["title"] = info.title;
+        if (!merged.contains("doi") || !merged.at("doi").is_string())
+            merged["doi"] = info.doi;
+        if (parsed->is_object() && parsed->contains("metadata") && parsed->at("metadata").is_object()) {
+            for (const auto& [name, value] : parsed->at("metadata").items())
+                if (!value.empty() && value != "")
+                    merged[name == "abstract" ? "abstract_note" : name] = value;
+        }
+        info.fields = &merged;
+        if (merged.contains("title") && merged.at("title").is_string())
+            info.title = merged.at("title").get_ref<const std::string&>();
+        if (merged.contains("doi") && merged.at("doi").is_string())
+            info.doi = merged.at("doi").get_ref<const std::string&>();
+    }
     const auto [field, index] = *selection;
     auto get = [&](const char* name) -> const Json* {
         if (!info.fields || !info.fields->contains(name) || info.fields->at(name).is_null())
@@ -125,14 +236,22 @@ Outcome<void> addStructure(Json& result, DocumentInfo info, std::string_view tex
         case Field::Attachment:
             return stringPage(result, info.attachment, request);
         case Field::Origin:
-            return stringPage(result, info.origin, request);
+            return stringPage(result, source.at("kind").get_ref<const std::string&>(), request);
         default:
             break;
     }
-    auto sections = extractSections(text, request.stop);
+    const Json* detail = nullptr;
+    if (field == Field::Detail) {
+        detail = parsed ? walk(*parsed, request.selector) : nullptr;
+        if (!detail)
+            return std::unexpected(missing);
+        if (detail->is_string())
+            return stringPage(result, detail->get_ref<const std::string&>(), request);
+    }
+    auto sections = parsed ? parsedSections(*parsed) : extractSections(text, request.stop);
     if (!sections)
         return std::unexpected(sections.error());
-    if (abstract && !abstract->get_ref<const std::string&>().empty() &&
+    if (!parsed && abstract && !abstract->get_ref<const std::string&>().empty() &&
         !std::ranges::any_of(*sections, [](const Section& s) { return s.kind == "abstract"; }))
         sections->insert(sections->begin(), Section{"Abstract", "abstract", "abstract",
                                                     abstract->get_ref<const std::string&>()});
@@ -164,10 +283,17 @@ Outcome<void> addStructure(Json& result, DocumentInfo info, std::string_view tex
     bool outline = field == Field::Outline;
     auto& out = result["structure"];
     if (outline) {
-        out = {{"item_key", info.item},
-               {"attachment_key", info.attachment},
-               {"source", {{"kind", info.origin}}}};
+        out = {{"item_key", info.item}, {"attachment_key", info.attachment}, {"source", source}};
+        if (parsed)
+            for (const auto* part : {"references", "figures"}) {
+                if (request.completeStructure)
+                    out[part] = budget.copy(parsed->at(part), part);
+                else
+                    budget.skip(parsed->at(part), part);
+            }
     }
+    if (detail)
+        out = budget.copy(*detail, std::string(request.selector));
     if (outline || field == Field::Metadata || field == Field::Authors) {
         auto& metadata = outline ? out["metadata"] : out;
         const std::string prefix = outline ? "metadata." : "";
@@ -194,9 +320,9 @@ Outcome<void> addStructure(Json& result, DocumentInfo info, std::string_view tex
         }
     }
     if (field == Field::Source)
-        out["kind"] = budget.clip(info.origin, "kind");
+        out = budget.copy(source, "source");
     if (field == Field::Level)
-        out = 1;
+        out = sections->at(*index).level;
     if (field == Field::Section)
         out = budget.section(sections->at(*index), "", false);
     Json available = {"metadata.title"};
@@ -219,6 +345,10 @@ Outcome<void> addStructure(Json& result, DocumentInfo info, std::string_view tex
             rows.push_back(budget.section(sections->at(i), outline ? "sections" + path : path,
                                           outline && !request.completeStructure));
     }
+    const auto count = [&](const char* part) { return parsed ? parsed->at(part).size() : 0uz; };
+    for (const auto* part : {"references", "figures"})
+        if (count(part))
+            available.push_back(std::string(part) + "[0]");
     if (outline)
         out["sections"] = std::move(rows);
     if (field == Field::Sections)
@@ -227,8 +357,8 @@ Outcome<void> addStructure(Json& result, DocumentInfo info, std::string_view tex
                                 {"offset", 0},
                                 {"next_offset", nullptr},
                                 {"section_count", sections->size()},
-                                {"reference_count", 0},
-                                {"figure_count", 0},
+                                {"reference_count", count("references")},
+                                {"figure_count", count("figures")},
                                 {"total_chars", budget.total},
                                 {"returned_chars", budget.used},
                                 {"truncated", budget.used < budget.total},
@@ -238,5 +368,7 @@ Outcome<void> addStructure(Json& result, DocumentInfo info, std::string_view tex
     return {};
 } catch (Failure failure) {
     return std::unexpected(failure);
+} catch (const Json::exception&) {
+    return std::unexpected(Failure{"invalid_response", "Malformed paper structure payload."});
 }
 } // namespace paperbridge

@@ -1,3 +1,4 @@
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include <paperbridge/app/import.hpp>
 #include <paperbridge/app/records.hpp>
 #include <paperbridge/app/research.hpp>
+#include <paperbridge/app/yams.hpp>
 
 namespace paperbridge {
 namespace {
@@ -75,6 +77,7 @@ template <typename T> T need(Outcome<T> value) {
 struct Loaded {
     Page page;
     std::string problem;
+    bool file = false; // The address answers with a file to save, not with a page.
 };
 struct Download {
     std::string bytes, problem, finalUrl;
@@ -105,6 +108,16 @@ public:
     ~Tab() { finish(); }
     void leaveOpen(bool open = true) { keep_ = open; }
 
+    // Opens a PDF link. A site can answer the first request with a page and send the file only to
+    // a tab, so this tab must not save it in the user's downloads.
+    Loaded openLink(const std::string& url) {
+        const auto limit = std::min(budget_.deadline, Clock::now() + pageLimit);
+        (void)attempt("Page.setDownloadBehavior", {{"behavior", "deny"}}, limit);
+        auto loaded = open(url);
+        (void)attempt("Page.setDownloadBehavior", {{"behavior", "default"}}, limit);
+        return loaded;
+    }
+
     Loaded open(const std::string& url) {
         const auto limit = std::min(budget_.deadline, Clock::now() + pageLimit);
         auto reply = attempt("Page.navigate", {{"url", url}}, limit);
@@ -116,7 +129,8 @@ public:
                     "navigation failed: " + error.substr(0, 80) +
                         (error == "net::ERR_ABORTED"
                              ? " (if the browser downloads PDFs, set it to open them)"
-                             : "")};
+                             : ""),
+                    error == "net::ERR_ABORTED"};
         Json state, last;
         for (int steady = 0; steady < 5; std::this_thread::sleep_for(100ms)) {
             auto now = evaluate(stateScript, limit);
@@ -301,6 +315,7 @@ private:
         if (!handle)
             return;
         const auto stream = "blob:" + handle->value("uuid", "");
+        result.bytes.reserve(size);
         if (!drain(stream, size, limit, result.bytes))
             return;
         (void)attempt("IO.close", {{"handle", stream}}, limit);
@@ -333,7 +348,7 @@ struct Paper {
 
 Visit visit(Tab& tab, const Paper& paper, const std::string& url) {
     Visit result;
-    auto [page, problem] = tab.open(url);
+    auto [page, problem, file] = tab.open(url);
     if (!problem.empty()) {
         result.note = problem;
         return result;
@@ -389,11 +404,13 @@ Visit visit(Tab& tab, const Paper& paper, const std::string& url) {
         const bool leave = got.blocked || (link.open && got.bytes.empty() && got.problem.empty());
         if (leave) {
             // Follow the link in the tab, then read the PDF from where it leads.
-            auto [target, failed] = tab.open(link.url);
+            auto [target, failed, saves] = tab.openLink(link.url);
             if (failed.empty() && elsewhere(target))
                 return result;
             if (failed.empty() && target.type.contains("pdf"))
                 got = tab.fetch(target.url);
+            else if (saves)
+                got = tab.load(link.url); // The site has let the tab through.
             else
                 got.problem = failed.empty()
                                   ? "the PDF link opened a page that does not start with %PDF-"
@@ -537,8 +554,9 @@ std::string follow(Tab& tab, const Paper& paper, std::deque<Route> routes, Fetch
 
 Json importMetadata(const Json& work) {
     Json metadata = {{"doi", work.at("doi")}};
-    for (auto [from, to] : {std::pair{"title", "title"}, std::pair{"container_title", "venue"},
-                            std::pair{"abstract_note", "abstract_note"}})
+    for (auto [from, to] :
+         {std::pair{"title", "title"}, std::pair{"container_title", "venue"},
+          std::pair{"abstract_note", "abstract_note"}, std::pair{"arxiv_id", "arxiv_id"}})
         if (work.contains(from))
             metadata[to] = work.at(from);
     if (!work.at("authors").empty())
@@ -574,8 +592,10 @@ void save(const LocalPolicy& policy, const Json& work, std::string bytes, std::s
     } else if (saved->extracted)
         result["extractor"] = pdfExtractor().empty() ? "builtin" : "pdftotext";
     result["ingested"] = true;
-    indexStored(policy.corpus);
-    result["paper_id"] = saved->paper.at("metadata").at("id");
+    indexStoredPaper(policy.corpus, saved->paper);
+    const auto id = saved->paper.at("metadata").at("id").get<std::string>();
+    result["paper_id"] = id;
+    copyToYams(policy.corpus, id, stop, result);
     if (!saved->replaced.empty())
         result["replaced"] = saved->replaced;
 }
@@ -598,7 +618,10 @@ Outcome<std::string> saveCopy(const std::filesystem::path& directory, const std:
         return std::unexpected(unwritable);
     const auto file = fs::absolute(directory, error).lexically_normal() / (name + ".pdf");
     if (fs::exists(fs::symlink_status(file, error))) {
-        const auto old = loadFile(file);
+        std::error_code sizeError;
+        const auto existingSize = fs::file_size(file, sizeError);
+        const auto old = (!sizeError && existingSize == bytes.size()) ? loadFile(file)
+                                                                      : Outcome<std::string>(std::unexpected(unwritable));
         if (!old || *old != bytes)
             return std::unexpected(Failure{"output_exists",
                                            "The --out directory has another file with this paper's "
@@ -622,6 +645,54 @@ Json failed(Json result, const std::string& reason) {
     result["reason"] = reason;
     return result;
 }
+
+// Copies and stores the PDF, as the run asks.
+Json keep(const LocalPolicy& policy, const FetchRun& run, const Json& work, std::string bytes,
+          std::stop_token stop, Json result) {
+    result["bytes"] = bytes.size();
+    const auto copy = run.directory.empty() ? Outcome<std::string>{}
+                                            : saveCopy(run.directory, work.at("doi"), bytes);
+    if (run.store)
+        save(policy, work, std::move(bytes), std::move(stop), result);
+    if (!copy)
+        return failed(std::move(result), copy.error().reason);
+    put(result, "saved_path", *copy);
+    return result;
+}
+
+// arXiv is open, so its papers need no browser. Crossref does not know their DOIs.
+constexpr std::string_view preprint = "10.48550/arxiv.";
+Json fromArxiv(const LocalPolicy& policy, FetchRun& run, const std::string& id,
+               ProviderBudget budget, Json result) {
+    run.opened = true; // A list then waits before the next request.
+    const auto hits =
+        need(adapter(Provider::Arxiv)
+                 .search(Provider::Arxiv, {id, 1, 0, 1, budget.stop, budget.deadline}, {true, 0}));
+    if (hits.empty())
+        return failed(std::move(result), "arXiv does not have this paper");
+    const auto& hit = hits.front();
+    Json work = {{"doi", result.at("doi")},
+                 {"arxiv_id", id},
+                 {"container_title", "arXiv"},
+                 {"authors", hit.authors}};
+    put(work, "title", hit.title);
+    put(work, "abstract_note", hit.abstractText);
+    put(work, "year", hit.year);
+    put(result, "title", hit.title);
+    result.update({{"provider", "arxiv"},
+                   {"rule", "arxiv_pdf"},
+                   {"route", "direct"},
+                   {"landing_url", "https://arxiv.org/abs/" + id},
+                   {"pdf_url", "https://arxiv.org/pdf/" + id}});
+    auto bytes = need(arxivPdf(id, budget));
+    if (const auto problem = pages::pdfProblem(bytes); !problem.empty()) {
+        result["status"] = "no_pdf";
+        result["reason"] = problem;
+        return result;
+    }
+    result["status"] = "ok";
+    return keep(policy, run, work, std::move(bytes), budget.stop, std::move(result));
+}
 } // namespace
 
 Outcome<Json> fetchPaper(const LocalPolicy& policy, const Json& args, ProviderBudget budget,
@@ -638,7 +709,10 @@ Outcome<Json> fetchPaper(const LocalPolicy& policy, const Json& args, ProviderBu
     if (!address)
         return std::unexpected(address.error());
     auto input = text("doi", "");
-    const auto doi = input.size() <= 2048 ? normalizedDoi(input) : std::string{};
+    auto doi = input.size() <= 2048 ? normalizedDoi(input) : std::string{};
+    if (const auto id = input.size() <= 2048 && doi.empty() ? arxivId(input) : std::string{};
+        !id.empty())
+        doi = std::string(preprint) + id;
     // Show a long wrong value only up to a whole character.
     if (auto size = std::min(input.size(), 256uz); size < input.size()) {
         while (size && (static_cast<unsigned char>(input[size]) & 0xc0) == 0x80)
@@ -652,8 +726,13 @@ Outcome<Json> fetchPaper(const LocalPolicy& policy, const Json& args, ProviderBu
         auto papers = cachedPapers(policy.corpus);
         if (!papers)
             return std::unexpected(papers.error());
+        // A stored preprint can have only its arXiv ID.
+        std::string known;
+        if (doi.starts_with(preprint))
+            if (const auto row = findPaper(policy.corpus, "arxiv:" + doi.substr(preprint.size())))
+                known = row->at("paper").at("metadata").at("id");
         for (const auto& paper : *papers)
-            if (paper.fullText && normalizedDoi(paper.doi) == doi) {
+            if (paper.fullText && (normalizedDoi(paper.doi) == doi || paper.id == known)) {
                 if (!run->directory.empty()) {
                     const auto file =
                         policy.corpus / "files" / paper.hash.substr(0, 2) / (paper.hash + ".pdf");
@@ -669,6 +748,21 @@ Outcome<Json> fetchPaper(const LocalPolicy& policy, const Json& args, ProviderBu
                 put(result, "title", paper.title);
                 return result;
             }
+    }
+    if (doi.starts_with(preprint)) {
+        const auto id = arxivId(std::string_view(doi).substr(preprint.size()));
+        if (id.empty())
+            return failed(std::move(result), "not an arXiv ID");
+        if (auto access = checkProviderAccess(Provider::Arxiv); !access)
+            return std::unexpected(access.error());
+        try {
+            return fromArxiv(policy, *run, id, budget, result);
+        } catch (const Failure& failure) {
+            const std::string_view code = failure.code;
+            if (code == "cancelled" || code == "timeout")
+                return std::unexpected(failure);
+            return failed(std::move(result), failure.reason);
+        }
     }
     if (!permitted(Permission::Browser))
         return std::unexpected(Failure{
@@ -753,15 +847,7 @@ Outcome<Json> fetchPaper(const LocalPolicy& policy, const Json& args, ProviderBu
         }
         if (bytes.empty())
             return result;
-        result["bytes"] = bytes.size();
-        const auto copy =
-            run->directory.empty() ? Outcome<std::string>{} : saveCopy(run->directory, doi, bytes);
-        if (run->store)
-            save(policy, work, std::move(bytes), budget.stop, result);
-        if (!copy)
-            return failed(std::move(result), copy.error().reason);
-        put(result, "saved_path", *copy);
-        return result;
+        return keep(policy, *run, work, std::move(bytes), budget.stop, std::move(result));
     } catch (const Failure& failure) {
         const std::string_view code = failure.code;
         if (code == "cancelled" || code == "timeout")

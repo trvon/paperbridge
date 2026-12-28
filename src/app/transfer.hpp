@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <stop_token>
+#include <string_view>
 #include <curl/curl.h>
 
 namespace paperbridge {
@@ -13,7 +14,8 @@ public:
     RoutedRequest& operator=(const RoutedRequest&) = delete;
     [[nodiscard]] CURLcode send(CURL* client, std::stop_token stop,
                                 std::chrono::steady_clock::time_point deadline,
-                                std::chrono::steady_clock::duration cooldown = {});
+                                std::chrono::steady_clock::duration cooldown = {},
+                                std::string_view targetUrl = {});
 
 private:
     const char* component_;

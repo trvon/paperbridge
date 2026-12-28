@@ -15,19 +15,18 @@ import threading
 import time
 import unittest
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/dev"))
 fixture = importlib.import_module("browser_fixture")
+ref = importlib.import_module("reference_contract")
 BINARY = ROOT / "target/cpp-debug/paperbridge-cpp"
 if __name__ == "__main__" and len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
     BINARY = Path(sys.argv.pop(1)).resolve()
 
-SAMPLES = ROOT / "crates/paperseed/tests/fixtures"
-PDF = (SAMPLES / "arxiv_1408_5939_planar_subgraphs.pdf").read_bytes()
+PDF = (ROOT / "tests/fixtures/pdf/arxiv_1408_5939_planar_subgraphs.pdf").read_bytes()
 DOI = "10.1145/3460120.3484766"
 PROXY = "uccs.idm.oclc.org"
 GATEWAY = f"https://{PROXY}/login?url="
@@ -589,6 +588,21 @@ class Scenarios:
         self.assertEqual(self.chrome.downloads, [])
         self.closed()
 
+    def test_a_pdf_behind_a_page_that_lets_a_tab_through(self):
+        doi, landing = (
+            "10.3390/app14210665",
+            "https://www.mdpi.com/2076-3417/14/22/10665",
+        )
+        link = "https://files.example.org/applsci-14-10665.pdf"
+        self.web.works[doi] = work(doi, landing)
+        self.web.redirect("https://doi.org/" + doi, landing)
+        self.web.html(landing, f'<meta name="citation_pdf_url" content="{link}">')
+        self.web.attachment(link, PDF)
+        self.web.check(link, "<title>One moment</title>")
+        self.expect(self.fetch(doi), status="ok", route="direct", pdf_url=link)
+        self.assertEqual(self.chrome.downloads, [])
+        self.closed()
+
     def test_a_site_that_the_proxy_does_not_cover(self):
         """The proxy says so at its login address, and each question can notify the library."""
         self.institution(resolver=False)
@@ -884,8 +898,52 @@ class FakeBrowser(Scenarios, unittest.TestCase):
         self.expect(self.fetch(), error="invalid_corpus")
         self.assertEqual(self.chrome.commands, [])
 
+    def test_arxiv_needs_no_browser(self):
+        self.env["PAPERBRIDGE_ALLOW_BROWSER"] = "0"
+        atom = """<feed xmlns="http://www.w3.org/2005/Atom"><entry>
+            <id>http://arxiv.org/abs/2401.01234v2</id><title>River ecology</title>
+            <published>2024-01-03T12:00:00Z</published><summary>Cold water.</summary>
+            <author><name>Ada Lovelace</name></author></entry></feed>"""
+        found = 200, "application/atom+xml", atom.encode()
+        self.web.arxiv["/arxiv/api/query"] = found
+        self.web.arxiv["/arxiv/pdf/2401.01234"] = 200, "application/pdf", PDF
+        doi = "10.48550/arxiv.2401.01234"
+        result = self.fetch("10.48550/arXiv.2401.01234")
+        self.expect(
+            result,
+            doi=doi,
+            status="ok",
+            rule="arxiv_pdf",
+            ingested=True,
+            bytes=len(PDF),
+        )
+        [row] = self.papers()
+        metadata = row["paper"]["metadata"]
+        kept = {"doi": doi, "arxiv_id": "2401.01234", "title": "River ecology"}
+        kept |= {"year": 2024, "venue": "arXiv", "authors": ["Ada Lovelace"]}
+        self.assertEqual(metadata, metadata | kept)
+        self.expect(self.fetch("arXiv:2401.01234"), cached=True, doi=doi)
+        stored = self.home / "with-id.json"
+        stored.write_text(json.dumps({"title": "Kept", "arxiv_id": "2402.00001"}))
+        (self.home / "kept.txt").write_text("Kept text.")
+        add = [BINARY, "papers", "add", "kept.txt", "--metadata", "with-id.json"]
+        subprocess.run(
+            add, env=self.env, cwd=self.home, check=True, capture_output=True
+        )
+        self.expect(self.fetch("2402.00001"), cached=True, title="Kept")
+        self.web.arxiv["/arxiv/pdf/2401.01234"] = 200, "application/pdf", PDF[:-3000]
+        self.expect(self.fetch(doi, force=True), status="no_pdf", ingested=False)
+        self.web.arxiv["/arxiv/pdf/2401.01234"] = 200, "text/html", b"busy"
+        self.expect(self.fetch(doi, force=True), status="failed")
+        self.web.arxiv["/arxiv/api/query"] = 200, "application/atom+xml", b"<feed/>"
+        self.expect(self.fetch("2401.09999"), status="failed")
+        self.expect(self.fetch("10.48550/arxiv.x"), status="failed")
+        self.assertEqual(self.chrome.commands, [])
+        self.env["PAPERBRIDGE_ALLOW_PROVIDERS"] = "0"
+        self.expect(self.fetch("2401.09999"), error="provider_disabled")
+
     def test_no_extractor_keeps_the_pdf(self):
-        self.env["PAPERBRIDGE_PDFTOTEXT"] = "/missing"
+        self.env["PAPERBRIDGE_PDFTOTEXT"] = str(self.home / "missing")
         self.web.works[DOI] = work()
         self.web.pdf("https://doi.org/" + DOI, PDF)
         result = self.fetch()
@@ -967,35 +1025,6 @@ class RealBrowser(Scenarios, unittest.TestCase):
         self.assertFalse(lock.is_symlink())
 
 
-def main():
-    """Each scenario has its own server, browser and home, so several can run at once."""
-    loader, names = unittest.defaultTestLoader, sys.argv[1:]
-    module = sys.modules["__main__"]
-    suite = loader.loadTestsFromNames(names, module) if names else None
-    stack, cases = [suite or loader.loadTestsFromModule(module)], []
-    while stack:
-        item = stack.pop()
-        stack.extend(item) if isinstance(item, unittest.TestSuite) else cases.append(
-            item
-        )
-
-    def run(case):
-        result = unittest.TestResult()
-        case.run(result)
-        return result
-
-    # A real browser is heavy; a fake one mostly waits.
-    with ThreadPoolExecutor(3 if fixture.test_browser() else 8) as pool:
-        results = list(pool.map(run, cases))
-    bad = [entry for result in results for entry in result.failures + result.errors]
-    for case, text in bad:
-        print(f"{case}\n{text}", file=sys.stderr)
-    skipped = sum(len(result.skipped) for result in results)
-    print(
-        f"Ran {len(cases)} tests, {len(bad)} failed, {skipped} skipped", file=sys.stderr
-    )
-    sys.exit(bool(bad))
-
-
 if __name__ == "__main__":
-    main()
+    # A real browser is heavy; a fake one mostly waits.
+    ref.run_tests(3 if fixture.test_browser() else 8)

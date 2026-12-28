@@ -17,6 +17,7 @@ struct Chapter {
 struct Section {
     std::string heading, id, kind;
     std::string_view text;
+    int level = 1;
 };
 enum class Field {
     Outline,
@@ -31,6 +32,7 @@ enum class Field {
     Item,
     Attachment,
     Sections,
+    Detail, // Part of the references or figures. The path says which.
     Section,
     Heading,
     Id,
@@ -43,6 +45,8 @@ struct Selection {
     std::optional<std::size_t> index{};
 };
 [[nodiscard]] Outcome<Selection> parseSelector(std::string_view path);
+// The kind of a section with this heading, or nothing.
+[[nodiscard]] std::string_view sectionKind(std::string_view heading);
 [[nodiscard]] Outcome<std::vector<Section>> extractSections(std::string_view text,
                                                             std::stop_token stop);
 } // namespace paperbridge

@@ -1,3 +1,4 @@
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cctype>
 #include <pugixml.hpp>
@@ -114,18 +115,87 @@ void authors(ProviderHit& hit, const Json& list, const char* key) {
     } else
         add(list);
 }
+std::string decodeEntities(std::string_view input) {
+    std::string out;
+    out.reserve(input.size());
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        if (input[i] == '&') {
+            const auto tail = input.substr(i);
+            if (tail.starts_with("&amp;")) {
+                out += '&';
+                i += 4;
+                continue;
+            }
+            if (tail.starts_with("&apos;") || tail.starts_with("&#39;")) {
+                out += '\'';
+                i += tail.starts_with("&apos;") ? 5 : 4;
+                continue;
+            }
+            if (tail.starts_with("&quot;")) {
+                out += '"';
+                i += 5;
+                continue;
+            }
+            if (tail.starts_with("&lt;")) {
+                out += '<';
+                i += 3;
+                continue;
+            }
+            if (tail.starts_with("&gt;")) {
+                out += '>';
+                i += 3;
+                continue;
+            }
+        }
+        out += input[i];
+    }
+    return out;
+}
+
+std::string dblpField(const Json& data, const char* key, bool joinAll = false) {
+    const auto it = data.find(key);
+    if (it == data.end() || it->is_null())
+        return {};
+    if (it->is_string())
+        return decodeEntities(it->get_ref<const std::string&>());
+    if (it->is_number_integer())
+        return std::to_string(it->get<std::int64_t>());
+    if (it->is_number_unsigned())
+        return std::to_string(it->get<std::uint64_t>());
+    if (it->is_array()) {
+        std::string out;
+        for (const auto& item : *it) {
+            if (!item.is_string())
+                continue;
+            const auto part = decodeEntities(item.get_ref<const std::string&>());
+            if (part.empty())
+                continue;
+            if (!joinAll)
+                return part;
+            if (!out.empty())
+                out += ", ";
+            out += part;
+        }
+        return out;
+    }
+    return {};
+}
+
 ProviderHit dblp(const Json& row) {
     const auto& data = row.at("info");
     ProviderHit hit;
-    hit.title = field(data, "title");
-    hit.venue = field(data, "venue");
-    hit.year = year(field(data, "year"));
-    hit.doi = normalizedDoi(field(data, "doi"));
-    hit.url = field(data, "url");
-    if (hit.url.empty() && !field(data, "key").empty())
-        hit.url = "https://dblp.org/rec/" + field(data, "key");
-    if (data.contains("authors") && data.at("authors").contains("author"))
+    hit.title = dblpField(data, "title");
+    hit.venue = dblpField(data, "venue", true);
+    hit.year = year(dblpField(data, "year"));
+    hit.doi = normalizedDoi(dblpField(data, "doi"));
+    hit.url = dblpField(data, "url");
+    if (hit.url.empty() && !dblpField(data, "key").empty())
+        hit.url = "https://dblp.org/rec/" + dblpField(data, "key");
+    if (data.contains("authors") && data.at("authors").contains("author")) {
         authors(hit, data.at("authors").at("author"), "text");
+        for (auto& a : hit.authors)
+            a = decodeEntities(a);
+    }
     return hit;
 }
 ProviderHit review(const Json& note, SearchDetail detail) {
@@ -216,9 +286,19 @@ Outcome<ProviderWindow> scholarlyWindow(Provider source, const SearchRequest& re
     const Json* rows = &*data;
     if (source == Provider::Dblp) {
         const auto& hits = data->at("result").at("hits");
-        if (!hits.contains("hit") && field(hits, "@total") == "0")
-            return ProviderWindow{};
-        rows = &hits.at("hit");
+        if (!hits.contains("hit")) {
+            const auto total = dblpField(hits, "@total");
+            if (total == "0" || total.empty())
+                return ProviderWindow{};
+            return std::unexpected(invalid);
+        }
+        const auto& hitNode = hits.at("hit");
+        if (hitNode.is_object()) {
+            ProviderWindow window;
+            window.push_back(dblp(hitNode));
+            return window;
+        }
+        rows = &hitNode;
     } else if (source == Provider::OpenReview)
         rows = &data->at("notes");
     if (!rows->is_array())

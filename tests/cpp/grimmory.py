@@ -3,6 +3,7 @@
 import base64
 import contextlib
 import json
+import os
 import secrets
 import select
 import subprocess
@@ -510,7 +511,8 @@ class Grimmory(unittest.TestCase):
         args = ("download", "--grimmory-book-id", "42", "--output", str(dest))
         self.assertEqual(self.cli(*args)["bytes"], len(self.body))
         self.assertEqual(dest.read_bytes(), self.body.encode())
-        self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
+        if os.name == "posix":
+            self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
         self.body = "replacement"
         self.assertEqual(self.cli(*args, error=True)["error"], "output_exists")
         self.assertEqual(dest.read_bytes(), b"PK\x00binary")

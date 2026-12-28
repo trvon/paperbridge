@@ -1,7 +1,10 @@
 #pragma once
 #include <optional>
-#include <CLI/CLI.hpp>
 #include <paperbridge/app/browser.hpp>
+
+namespace CLI {
+class App;
+}
 
 namespace paperbridge {
 // The browser commands, for the Chrome that papers fetch uses.

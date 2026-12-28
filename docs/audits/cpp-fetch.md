@@ -55,6 +55,7 @@ tested against fixtures only.
 | Text already stored | Kept; `extractor` is absent |
 | Existing license | Kept |
 | Same-origin link that redirects elsewhere | Followed in the tab |
+| arXiv ID or `10.48550/arXiv` DOI | Fetched from arXiv without a browser. Crossref does not have these, so Rust fails. |
 | `timeout_ms` | Extra argument |
 | Sign-in page address | Query removed unless the page is on the gateway |
 | Repeated sign-in | Each call tries again and can leave another tab. A Rust batch remembers the host. |
@@ -94,7 +95,7 @@ to this machine. Every test names its own endpoint, never port 9222.
   replaced file: 1,557 states. Deleting before publishing, or after releasing
   the lock, leaves a dangling record.
 - Rust reads and indexes a corpus after a replacement (`import_parity.py`).
-- `McpCalls.tla` covers one worker. The two workers share no state; the reader
+- `McpCalls.tla` covers one worker. The two workers share only the corpus, under its lock; the reader
   checks a request ID against both.
 
 ## Design review
@@ -121,3 +122,12 @@ EZproxy answers with "Bad Hostname" at its login address. This was taken for a
 sign-in: the free copy at the publisher was not tried, and the rest of a list was
 given up. It is now `gateway_menu`, and the publisher's page is tried next. The page
 can also send the library staff a notice, so a list asks once per publisher.
+
+## A PDF that only a tab gets, 2026-12-24
+
+Some publishers answer the page's own request with a check, but let a tab through to
+the PDF. If the request brings no PDF, the link is now opened in the tab and the file
+that Chrome saves is taken (`Tab::openLink`, `Loaded::file`).
+
+**Not verified in a real Chrome.** Only the fake browser was used
+(`test_a_pdf_behind_a_page_that_lets_a_tab_through`), because Chrome tests are paused.

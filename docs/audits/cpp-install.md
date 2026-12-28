@@ -7,9 +7,9 @@ paperbridge status              # what is on
 ```
 
 The script builds with ThinLTO, dead stripping and static utf8proc, blake3,
-pugixml and zpdf. The program needs only libraries that come with macOS. Linux is not
-tested. `setup.sh`, npm and the Homebrew formula still install Rust, because C++
-has no `config`, `completions`, `update` or `browser` commands yet.
+pugixml and zpdf. The program needs only libraries that come with the system. For Linux and Windows see
+[cpp-platforms.md](cpp-platforms.md). `setup.sh` runs this script. npm and the
+Homebrew formula deliver C++ from the first 3.0 release; until then they have 2.x.
 
 ## Settings
 
@@ -44,7 +44,8 @@ with the same flags for blake3, pugixml, toml++ and utf8proc.
 | Injected libraries, writable code (macOS) | hardened runtime signature |
 | Linux | read-only relocations, no executable stack, stack clash, CET or BTI |
 
-The Linux part and a GCC build are not tested. macOS supplies SQLite and libcurl.
+The Linux part is tested with Clang 20. A GCC build is not. macOS supplies SQLite and
+libcurl. Windows gets the same flags, address randomization and no executable data.
 zpdf has Zig's own safety checks. Sanitizer builds leave out the checks that they
 do themselves.
 
