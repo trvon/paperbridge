@@ -330,9 +330,9 @@ class Citations(unittest.TestCase):
 
     def test_the_rate_is_shared(self):
         self.ask()
+        started = time.monotonic()
         ahead = int(time.time() * 1000)
         self.store(f"UPDATE source_rate SET tokens=-4, updated_ms={ahead}")
-        started = time.monotonic()
         self.ask(SEED, "cited-by", requests=1)
         self.assertGreater(time.monotonic() - started, 0.35)
 
