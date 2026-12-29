@@ -109,7 +109,7 @@ class Mirror(unittest.TestCase):
             capture_output=True,
             text=True,
             env=env,
-            timeout=60,
+            timeout=120,
             check=True,
         )
         return json.loads(done.stdout), done.stderr

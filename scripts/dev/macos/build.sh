@@ -16,4 +16,6 @@ if [[ ! -d "$build" ]]; then
     --buildtype=release -Db_lto=true -Db_lto_mode=thin -Dcpp_link_args=-Wl,-dead_strip
 fi
 meson compile -C "$build"
-meson test -C "$build" --timeout-multiplier=4 --print-errorlogs "$@"
+test_flags=(--timeout-multiplier=4 --print-errorlogs)
+[[ -z "${CI:-}" ]] || test_flags+=(--num-processes 2)
+meson test -C "$build" "${test_flags[@]}" "$@"
