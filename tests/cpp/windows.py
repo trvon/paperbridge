@@ -55,6 +55,11 @@ def environment(env):
         env.setdefault("XDG_DATA_HOME", os.path.join(home, ".local", "share"))
         env.setdefault("XDG_CONFIG_HOME", os.path.join(home, ".config"))
         env.setdefault("LOCALAPPDATA", os.path.join(home, "AppData", "Local"))
+    if pdftotext := env.get("PAPERBRIDGE_PDFTOTEXT"):
+        tool_dir = os.path.dirname(pdftotext)
+        if tool_dir:
+            existing = env.get("PATH", "")
+            env["PATH"] = f"{tool_dir};{existing}" if existing else tool_dir
     return SYSTEM | env
 
 

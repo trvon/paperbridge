@@ -61,8 +61,9 @@ core_dep = declare_dependency(link_with: core, include_directories: headers)
 
 platform = [host_machine.system() == 'windows' ? 'src/platform/windows.cpp' : 'src/platform/posix.cpp']
 platform_libraries = []
+windows_res = []
 if host_machine.system() == 'windows'
-  platform += import('windows').compile_resources('src/platform/windows.rc', depend_files: 'src/platform/windows.manifest')
+  windows_res = [import('windows').compile_resources('src/platform/windows.rc', depend_files: 'src/platform/windows.manifest')]
   platform_libraries = [cpp.find_library('ws2_32'), cpp.find_library('advapi32'), cpp.find_library('user32')]
 endif
 sqlite3_dep = dependency('sqlite3', version: '>=3.31')
@@ -83,7 +84,7 @@ schemas_lib = static_library('paperbridge-schemas', contract, 'src/cli/schemas.c
   dependencies: [core_dep, json_dep])
 
 candidate = executable('paperbridge-cpp', 'src/cli/main.cpp', 'src/cli/console.cpp', 'src/cli/changes.cpp', 'src/cli/config.cpp', 'src/cli/browser.cpp', 'src/cli/fetch.cpp', 'src/cli/completions.cpp', 'src/cli/update.cpp', 'src/cli/mcp.cpp', 'src/app/records.cpp', 'src/app/fetch.cpp', 'src/app/pages.cpp', 'src/app/devtools.cpp', 'src/app/browser.cpp',
-  'src/app/transfer.cpp', 'src/app/grimmory.cpp', 'src/app/library.cpp', 'src/app/providers.cpp', 'src/app/doi.cpp', 'src/app/bibliographic.cpp', 'src/app/scholarly.cpp', 'src/app/catalogs.cpp', 'src/app/keyed.cpp', 'src/app/external.cpp', 'src/app/research.cpp', 'src/app/workspace.cpp', 'src/app/yams.cpp', 'src/app/mirror.cpp', 'src/app/structure.cpp', 'src/app/grobid.cpp', 'src/app/scaffold.cpp', 'src/app/readaloud.cpp', 'src/app/access.cpp', 'src/app/citations.cpp', 'src/app/citegraph.cpp', 'src/app/writes.cpp', 'src/app/identity.cpp', 'src/app/remote_document.cpp', 'src/app/pdftext.cpp',
+  'src/app/transfer.cpp', 'src/app/grimmory.cpp', 'src/app/library.cpp', 'src/app/providers.cpp', 'src/app/doi.cpp', 'src/app/bibliographic.cpp', 'src/app/scholarly.cpp', 'src/app/catalogs.cpp', 'src/app/keyed.cpp', 'src/app/external.cpp', 'src/app/research.cpp', 'src/app/workspace.cpp', 'src/app/yams.cpp', 'src/app/mirror.cpp', 'src/app/structure.cpp', 'src/app/grobid.cpp', 'src/app/scaffold.cpp', 'src/app/readaloud.cpp', 'src/app/access.cpp', 'src/app/citations.cpp', 'src/app/citegraph.cpp', 'src/app/writes.cpp', 'src/app/identity.cpp', 'src/app/remote_document.cpp', 'src/app/pdftext.cpp', windows_res,
   install: true,
   install_tag: 'runtime',
   gnu_symbol_visibility: 'hidden',
@@ -95,7 +96,7 @@ candidate = executable('paperbridge-cpp', 'src/cli/main.cpp', 'src/cli/console.c
 open_tests = executable('open-tests', 'tests/cpp/open.cpp',
   dependencies: [core_dep, dependency('catch2-with-main', version: '>=3', include_type: 'system')])
 test('open contract', open_tests)
-platform_tests = executable('platform-tests', 'tests/cpp/platform.cpp', platform, include_directories: headers,
+platform_tests = executable('platform-tests', 'tests/cpp/platform.cpp', platform, windows_res, include_directories: headers,
   dependencies: [platform_libraries, dependency('threads'), dependency('catch2', version: '>=3', include_type: 'system')])
 test('platform', platform_tests)
 if get_option('hardened')
