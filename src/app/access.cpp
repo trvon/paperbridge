@@ -144,6 +144,7 @@ size_t receive(char* bytes, size_t size, size_t count, void* context) noexcept {
 Outcome<pages::Page> ask(std::string url, ProviderBudget budget) {
     const auto host = pages::parse(url).host;
     const auto* fixture = std::getenv("PAPERBRIDGE_PROVIDER_FIXTURE_PORT");
+    const auto proxy = configuredProxy();
     for (int step = 0; step < 5; ++step) {
         if (pages::parse(url).host != host)
             return pages::Page{url, {}, {}, {}};
@@ -165,7 +166,7 @@ Outcome<pages::Page> ask(std::string url, ProviderBudget budget) {
         auto* handle = client.get();
         Answer answer;
         if (!handle || curl_easy_setopt(handle, CURLOPT_URL, address.c_str()) != CURLE_OK ||
-            curl_easy_setopt(handle, CURLOPT_PROXY, "") != CURLE_OK ||
+            curl_easy_setopt(handle, CURLOPT_PROXY, proxy.c_str()) != CURLE_OK ||
             curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 0L) != CURLE_OK ||
             curl_easy_setopt(handle, CURLOPT_USERAGENT, "paperbridge-cpp/0.1") != CURLE_OK ||
             curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT_MS, connectMs) != CURLE_OK ||

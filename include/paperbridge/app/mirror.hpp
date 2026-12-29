@@ -3,9 +3,13 @@
 #include <paperbridge/app/providers.hpp>
 
 #include <condition_variable>
+#include <cstddef>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <set>
+#include <stop_token>
+#include <string_view>
 #include <thread>
 
 namespace paperbridge {
@@ -17,6 +21,13 @@ namespace paperbridge {
 // Finds an open-access PDF of a result and stores it. Returns the ID, or why there is none.
 [[nodiscard]] Outcome<std::string> mirror(const LocalPolicy& policy, const nlohmann::json& hit,
                                           ProviderBudget budget);
+
+// Durable retry queue for hits that failed transiently during background mirroring.
+void enqueueMirrorRetry(const std::filesystem::path& corpus, const nlohmann::json& hit,
+                        std::string_view reason);
+[[nodiscard]] Outcome<nlohmann::json> mirrorQueueStatus(const std::filesystem::path& corpus);
+[[nodiscard]] Outcome<nlohmann::json> drainMirrorQueue(const LocalPolicy& policy,
+                                                       std::size_t limit, std::stop_token stop);
 
 // Stores results in the background, so that a search does not wait. Failures are not reported:
 // papers fetch says why a paper cannot be stored.

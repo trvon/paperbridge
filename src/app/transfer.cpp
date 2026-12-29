@@ -3,13 +3,17 @@
 #include <algorithm>
 #include <condition_variable>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <ranges>
 #include <string>
 #include <paperbridge/app/platform.hpp>
+#include <paperbridge/app/settings.hpp>
 
 namespace paperbridge {
 namespace {
@@ -26,6 +30,8 @@ struct OriginHealth {
 };
 struct Router {
     std::mutex mutex;
+    std::mutex healthIoMutex;
+    std::once_flag healthLoadOnce;
     std::condition_variable_any available;
     std::map<std::string, unsigned> origins;
     std::map<std::string, OriginHealth> health;
@@ -33,8 +39,22 @@ struct Router {
     std::map<std::string, Component> components;
     Json last = nullptr;
 };
+constexpr std::size_t kMaxHealthEntries = 256;
 bool circuitBreakerDisabled() noexcept {
     return std::getenv("PAPERBRIDGE_PROVIDER_FIXTURE_PORT") != nullptr;
+}
+std::int64_t unixNowSeconds() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+std::filesystem::path healthFilePath() {
+    if (circuitBreakerDisabled())
+        return {};
+    const auto base = platform::dataBase();
+    if (base.empty())
+        return {};
+    return base / "paperbridge/provider_health.json";
 }
 // Lifetime totals for this server process. Component names come only from adapters.
 Router& router() {
@@ -48,6 +68,129 @@ std::string originOf(std::string_view url) {
         return {};
     auto root = url.substr(0, url.find_first_of("/?#", scheme + 3));
     return root.contains('@') ? std::string{} : std::string(root);
+}
+
+void pruneHealthLocked(Router& state, Clock::time_point now) {
+    for (auto it = state.health.begin(); it != state.health.end();) {
+        if (it->second.openUntil <= now && it->second.consecutiveFailures < 3)
+            it = state.health.erase(it);
+        else
+            ++it;
+    }
+    while (state.health.size() >= kMaxHealthEntries) {
+        auto oldest = std::ranges::min_element(
+            state.health, [](const auto& a, const auto& b) {
+                return a.second.openUntil < b.second.openUntil;
+            });
+        state.health.erase(oldest);
+    }
+}
+
+void ensureHealthLoaded(Router& state) {
+    if (circuitBreakerDisabled())
+        return;
+    std::call_once(state.healthLoadOnce, [&] {
+        std::map<std::string, OriginHealth> loaded;
+        try {
+            namespace fs = std::filesystem;
+            const auto file = healthFilePath();
+            if (file.empty())
+                return;
+            const auto dir = file.parent_path();
+            if (platform::isLink(dir) || platform::isLink(file))
+                return;
+            std::error_code ec;
+            const auto st = fs::symlink_status(file, ec);
+            if (ec || !fs::is_regular_file(st))
+                return;
+            const auto size = fs::file_size(file, ec);
+            if (ec || size == 0 || size > 1uz * 1024 * 1024)
+                return;
+            std::ifstream stream(file, std::ios::binary);
+            if (!stream)
+                return;
+            const auto parsed = Json::parse(stream, nullptr, false);
+            if (!parsed.is_object())
+                return;
+            const auto safeSysNow = std::max<std::int64_t>(unixNowSeconds(), 0);
+            const auto steadyNow = Clock::now();
+            for (const auto& [key, val] : parsed.items()) {
+                if (loaded.size() >= kMaxHealthEntries)
+                    break;
+                if (key.empty() || originOf(key) != key || !val.is_number_integer())
+                    continue;
+                if (val.is_number_unsigned() &&
+                    val.get<std::uint64_t>() >
+                        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                    continue;
+                const auto epochUntil = val.get<std::int64_t>();
+                if (epochUntil <= safeSysNow)
+                    continue;
+                const auto remaining = std::min<std::int64_t>(epochUntil - safeSysNow, 86400);
+                loaded[key].openUntil = steadyNow + std::chrono::seconds(remaining);
+            }
+        } catch (...) {
+        }
+        if (loaded.empty())
+            return;
+        const std::lock_guard lock(state.mutex);
+        const auto now = Clock::now();
+        for (const auto& [key, entry] : loaded) {
+            if (const auto it = state.health.find(key); it != state.health.end()) {
+                it->second.openUntil = std::max(it->second.openUntil, entry.openUntil);
+            } else {
+                if (state.health.size() >= kMaxHealthEntries)
+                    pruneHealthLocked(state, now);
+                if (state.health.size() < kMaxHealthEntries)
+                    state.health.emplace(key, entry);
+            }
+        }
+    });
+}
+
+using HealthSnapshot = std::vector<std::pair<std::string, Clock::time_point>>;
+
+HealthSnapshot snapshotHealthLocked(const Router& state) {
+    const auto steadyNow = Clock::now();
+    HealthSnapshot snapshot;
+    snapshot.reserve(state.health.size());
+    for (const auto& [root, entry] : state.health) {
+        if (entry.openUntil > steadyNow)
+            snapshot.emplace_back(root, entry.openUntil);
+    }
+    return snapshot;
+}
+
+void writeHealthSnapshot(Router& state, const HealthSnapshot& snapshot) {
+    const std::lock_guard ioLock(state.healthIoMutex);
+    try {
+        namespace fs = std::filesystem;
+        const auto file = healthFilePath();
+        if (file.empty())
+            return;
+        const auto dir = file.parent_path();
+        if (platform::isLink(dir) || platform::isLink(file))
+            return;
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        if (ec || platform::isLink(dir) || platform::isLink(file))
+            return;
+        const auto sysNow = unixNowSeconds();
+        const auto steadyNow = Clock::now();
+        Json out = Json::object();
+        for (const auto& [root, openUntil] : snapshot) {
+            if (openUntil <= steadyNow)
+                continue;
+            const auto remaining = std::clamp<std::int64_t>(
+                std::chrono::ceil<std::chrono::seconds>(openUntil - steadyNow).count(), 0, 86400);
+            if (remaining > 0 && sysNow <= std::numeric_limits<std::int64_t>::max() - remaining)
+                out[root] = sysNow + remaining;
+        }
+        platform::StagedFile staged(dir, ".health-", out.dump());
+        if (staged.ready() && !platform::isLink(file))
+            static_cast<void>(staged.replace(file));
+    } catch (...) {
+    }
 }
 
 std::string origin(CURL* client, std::string_view targetUrl) {
@@ -180,6 +323,7 @@ bool RoutedRequest::originOpen(std::string_view targetUrl) {
     if (root.empty())
         return false;
     auto& state = router();
+    ensureHealthLoaded(state);
     std::lock_guard lock(state.mutex);
     const auto it = state.health.find(root);
     return it != state.health.end() && Clock::now() < it->second.openUntil;
@@ -190,8 +334,20 @@ void RoutedRequest::recordSuccess(std::string_view targetUrl) {
     if (root.empty())
         return;
     auto& state = router();
-    std::lock_guard lock(state.mutex);
-    state.health.erase(root);
+    ensureHealthLoaded(state);
+    std::optional<HealthSnapshot> snapshot;
+    {
+        std::lock_guard lock(state.mutex);
+        const auto it = state.health.find(root);
+        if (it == state.health.end())
+            return;
+        const bool wasOpen = it->second.openUntil > Clock::now();
+        state.health.erase(it);
+        if (wasOpen)
+            snapshot = snapshotHealthLocked(state);
+    }
+    if (snapshot)
+        writeHealthSnapshot(state, *snapshot);
 }
 
 void RoutedRequest::recordFailure(std::string_view targetUrl, Clock::duration cooldown,
@@ -202,18 +358,75 @@ void RoutedRequest::recordFailure(std::string_view targetUrl, Clock::duration co
     if (root.empty())
         return;
     auto& state = router();
-    std::lock_guard lock(state.mutex);
-    auto& entry = state.health[root];
-    const auto now = Clock::now();
-    if (entry.consecutiveFailures < 1000)
-        ++entry.consecutiveFailures;
-    if (immediateOpen) {
-        const auto pause = cooldown > Clock::duration::zero() ? cooldown : std::chrono::seconds(30);
-        entry.openUntil = std::max(entry.openUntil, now + pause);
-    } else if (entry.consecutiveFailures >= 3) {
-        const auto pause = cooldown > Clock::duration::zero() ? cooldown : std::chrono::seconds(60);
-        entry.openUntil = std::max(entry.openUntil, now + pause);
+    ensureHealthLoaded(state);
+    std::optional<HealthSnapshot> snapshot;
+    {
+        std::lock_guard lock(state.mutex);
+        const auto now = Clock::now();
+        if (!state.health.contains(root) && state.health.size() >= kMaxHealthEntries)
+            pruneHealthLocked(state, now);
+        auto& entry = state.health[root];
+        const auto previousOpenUntil = entry.openUntil;
+        if (entry.consecutiveFailures < 1000)
+            ++entry.consecutiveFailures;
+        if (immediateOpen) {
+            const auto pause =
+                cooldown > Clock::duration::zero() ? cooldown : std::chrono::seconds(30);
+            entry.openUntil = std::max(entry.openUntil, now + pause);
+        } else if (entry.consecutiveFailures >= 3) {
+            const auto pause =
+                cooldown > Clock::duration::zero() ? cooldown : std::chrono::seconds(60);
+            entry.openUntil = std::max(entry.openUntil, now + pause);
+        }
+        if (entry.openUntil > previousOpenUntil)
+            snapshot = snapshotHealthLocked(state);
     }
+    if (snapshot)
+        writeHealthSnapshot(state, *snapshot);
+}
+
+// Applies to provider APIs and link resolvers; direct open-access PDF downloads keep
+// CURLOPT_PROXY="" so they remain bound to the SSRF-checked public socket opener.
+std::string configuredProxy() {
+    if (std::getenv("PAPERBRIDGE_PROVIDER_FIXTURE_PORT") != nullptr)
+        return {};
+    const auto* setting = findSetting("http_proxy");
+    if (!setting)
+        return {};
+    if (const char* envVal = std::getenv("PAPERBRIDGE_HTTP_PROXY")) {
+        std::string raw(envVal);
+        if (raw.empty() || valueProblem(*setting, raw) != nullptr)
+            return {};
+        return raw;
+    }
+    struct ProxyCache {
+        std::mutex mutex;
+        std::filesystem::path path;
+        std::optional<platform::FileStamp> stamp;
+        std::string value;
+        bool initialized = false;
+    };
+    static ProxyCache cache;
+    const auto cfgPath = configPath();
+    const auto stamp = cfgPath.empty() ? std::nullopt : platform::fileStamp(cfgPath);
+    {
+        const std::lock_guard lock(cache.mutex);
+        if (cache.initialized && cache.path == cfgPath && cache.stamp == stamp)
+            return cache.value;
+    }
+    std::string resolved;
+    if (const auto found = readSetting(*setting);
+        found && !found->wrongType && found->value && !found->value->empty() &&
+        valueProblem(*setting, *found->value) == nullptr)
+        resolved = *found->value;
+    {
+        const std::lock_guard lock(cache.mutex);
+        cache.path = cfgPath;
+        cache.stamp = stamp;
+        cache.value = resolved;
+        cache.initialized = true;
+    }
+    return resolved;
 }
 
 std::optional<Failure> detectInterstitial(long status, std::string_view contentType,

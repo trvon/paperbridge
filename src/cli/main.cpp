@@ -12,6 +12,7 @@
 #include <paperbridge/app/grimmory.hpp>
 #include <paperbridge/app/import.hpp>
 #include <paperbridge/app/library.hpp>
+#include <paperbridge/app/mirror.hpp>
 #include <paperbridge/app/open.hpp>
 #include <paperbridge/app/pdf.hpp>
 #include <paperbridge/app/platform.hpp>
@@ -596,6 +597,18 @@ int main(int argc, char** argv) {
     auto* merge = command(papers, "merge", "Merge papers from another corpus into this one");
     std::string mergeSrc;
     merge->add_option("SRC", mergeSrc, "Source corpus directory")->required();
+    auto* mirrorGroup =
+        papers->add_subcommand("mirror", "Inspect or drain the background mirror retry queue")
+            ->require_subcommand(1, 1)
+            ->fallthrough();
+    auto* mirrorStatus =
+        command(mirrorGroup, "status", "Show pending papers in the mirror retry queue");
+    auto* mirrorDrain =
+        command(mirrorGroup, "drain", "Retry queued papers from the mirror retry queue");
+    std::size_t mirrorLimit = 50;
+    mirrorDrain
+        ->add_option("--limit", mirrorLimit, "Maximum queued papers to retry (default 50)")
+        ->check(CLI::Range(1, 1000));
 
     std::size_t citeLimit = 10, citeOffset = 0;
     bool citeRefresh = false;
@@ -686,7 +699,8 @@ int main(int argc, char** argv) {
     std::string root;
     for (auto* sub :
          {serve, status, search, check, open, quote, draft, list, add, remove, exported, share,
-          reindex, corpusStatus, verify, merge, links[0], links[1], links[2], fetch.app(), read})
+          reindex, corpusStatus, verify, merge, mirrorStatus, mirrorDrain, links[0], links[1],
+          links[2], fetch.app(), read})
         sub->add_option("--corpus", root, "Corpus directory (default: the configured one)");
 
     auto words = console::currentRoute({argv + 1, argv + argc});
@@ -917,6 +931,29 @@ int main(int argc, char** argv) {
                           << " papers (skipped " << merged->at("skipped").get<std::size_t>()
                           << ", errors " << merged->at("errors").get<std::size_t>() << ").\n";
             return merged->at("errors").get<std::size_t>() == 0 ? 0 : 1;
+        }
+        if (*mirrorStatus) {
+            auto queued = mirrorQueueStatus(policy->corpus);
+            if (!queued)
+                return report(queued.error(), json);
+            if (json)
+                std::cout << *queued << '\n';
+            else
+                std::cout << "Pending mirror retries: " << queued->at("pending").get<std::size_t>()
+                          << " (" << queued->at("path").get<std::string>() << ")\n";
+            return 0;
+        }
+        if (*mirrorDrain) {
+            auto drained = drainMirrorQueue(*policy, mirrorLimit, {});
+            if (!drained)
+                return report(drained.error(), json);
+            if (json)
+                std::cout << *drained << '\n';
+            else
+                std::cout << "Mirrored " << drained->at("mirrored").get<std::size_t>()
+                          << " papers (remaining " << drained->at("remaining").get<std::size_t>()
+                          << ", failed " << drained->at("failed").get<std::size_t>() << ").\n";
+            return 0;
         }
         if (*remove || *share) {
             const auto key = stored();

@@ -6,6 +6,7 @@
 #include <paperbridge/app/address.hpp>
 #include <paperbridge/app/corpus.hpp>
 #include <paperbridge/app/import.hpp>
+#include <paperbridge/app/platform.hpp>
 #include <paperbridge/app/records.hpp>
 #include <paperbridge/app/research.hpp>
 #include <paperbridge/app/settings.hpp>
@@ -13,8 +14,15 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <list>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
 
 #ifndef _WIN32
 #include <netinet/in.h>
@@ -160,6 +168,221 @@ std::string canonicalUrl(std::string url) {
         url.insert(4, "s");
     return url;
 }
+
+namespace fs = std::filesystem;
+constexpr std::size_t kMaxQueueEntries = 1000;
+constexpr int kMaxQueueAttempts = 5;
+
+struct QueueEntry {
+    std::string hitId;
+    Json hit;
+    std::string reason;
+    int attempts = 1;
+    std::int64_t updatedAtMs = 0;
+};
+
+std::mutex& mirrorQueueMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::int64_t nowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+bool isTransientMirrorError(std::string_view code) {
+    return code == "timeout" || code == "rate_limited" || code == "provider_unavailable" ||
+           code == "provider_circuit_open" || code == "bot_challenge" ||
+           code == "html_interstitial";
+}
+
+std::string hitIdOf(const Json& hit) {
+    if (!hit.is_object())
+        return {};
+    const auto it = hit.find("hit_id");
+    return (it != hit.end() && it->is_string()) ? it->get<std::string>() : std::string{};
+}
+
+fs::path mirrorQueuePath(const fs::path& corpus) {
+    return corpus / "mirror-queue.jsonl";
+}
+
+constexpr std::uintmax_t kMaxQueueFileBytes = 8uz * 1024 * 1024;
+constexpr std::size_t kMaxQueueLineBytes = 64uz * 1024;
+
+bool readBoundedLine(std::ifstream& stream, std::string& line, std::size_t maxBytes) {
+    line.clear();
+    bool sawAny = false;
+    bool overflow = false;
+    char ch = '\0';
+    while (stream.get(ch)) {
+        sawAny = true;
+        if (ch == '\n')
+            break;
+        if (!overflow) {
+            if (line.size() < maxBytes)
+                line.push_back(ch);
+            else
+                overflow = true;
+        }
+    }
+    if (!sawAny)
+        return false;
+    if (overflow)
+        line.clear();
+    return true;
+}
+
+bool acquireQueueLock(const fs::path& corpus, std::optional<platform::DirectoryLock>& lock,
+                      const std::stop_token& stop = {}) {
+    if (platform::isLink(corpus))
+        return false;
+    std::error_code ec;
+    fs::create_directories(corpus, ec);
+    if (ec || platform::isLink(corpus))
+        return false;
+    lock.emplace(corpus);
+    const auto deadline = Clock::now() + 2s;
+    for (auto state = lock->acquire(); state != platform::DirectoryLock::State::Held;
+         state = lock->acquire()) {
+        if (state == platform::DirectoryLock::State::Failed || stop.stop_requested() ||
+            Clock::now() >= deadline) {
+            lock.reset();
+            return false;
+        }
+        std::this_thread::sleep_for(10ms);
+    }
+    return true;
+}
+
+Outcome<std::vector<QueueEntry>> loadMirrorQueue(const fs::path& corpus) {
+    const auto path = mirrorQueuePath(corpus);
+    if (platform::isLink(corpus) || platform::isLink(path))
+        return std::unexpected(
+            Failure{"invalid_corpus", "mirror-queue.jsonl must not be a symbolic link."});
+    std::error_code ec;
+    const auto status = fs::symlink_status(path, ec);
+    if (ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory ||
+        (!ec && status.type() == fs::file_type::not_found))
+        return std::vector<QueueEntry>{};
+    if (ec)
+        return std::unexpected(
+            Failure{"invalid_corpus", "Could not inspect mirror-queue.jsonl."});
+    if (!fs::is_regular_file(status))
+        return std::unexpected(
+            Failure{"invalid_corpus", "mirror-queue.jsonl must be a regular file."});
+    const auto fileSize = fs::file_size(path, ec);
+    if (ec || fileSize > kMaxQueueFileBytes)
+        return std::unexpected(
+            Failure{"invalid_corpus", "mirror-queue.jsonl exceeds maximum supported size."});
+
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream.is_open())
+        return std::unexpected(
+            Failure{"invalid_corpus", "Could not read mirror-queue.jsonl."});
+
+    std::list<QueueEntry> ordered;
+    std::unordered_map<std::string, std::list<QueueEntry>::iterator> byId;
+    std::string line;
+    while (readBoundedLine(stream, line, kMaxQueueLineBytes)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (line.empty())
+            continue;
+        try {
+            auto parsed = Json::parse(line, nullptr, false);
+            if (parsed.is_discarded() || !parsed.is_object())
+                continue;
+            const auto idIt = parsed.find("hit_id");
+            const auto hitIt = parsed.find("hit");
+            if (idIt == parsed.end() || !idIt->is_string() || hitIt == parsed.end() ||
+                !hitIt->is_object())
+                continue;
+            auto hitId = idIt->get<std::string>();
+            if (hitId.empty())
+                continue;
+            int attempts = 1;
+            if (const auto attIt = parsed.find("attempts"); attIt != parsed.end()) {
+                if (!attIt->is_number_integer())
+                    continue;
+                attempts = attIt->get<int>();
+            }
+            if (attempts < 1 || attempts >= kMaxQueueAttempts)
+                continue;
+            std::string reason;
+            if (const auto reasonIt = parsed.find("reason"); reasonIt != parsed.end()) {
+                if (!reasonIt->is_string())
+                    continue;
+                reason = reasonIt->get<std::string>();
+            }
+            std::int64_t updatedAtMs = 0;
+            if (const auto tsIt = parsed.find("updated_at_ms"); tsIt != parsed.end()) {
+                if (!tsIt->is_number_integer())
+                    continue;
+                updatedAtMs = tsIt->get<std::int64_t>();
+            }
+            QueueEntry entry{
+                .hitId = std::move(hitId),
+                .hit = std::move(*hitIt),
+                .reason = std::move(reason),
+                .attempts = attempts,
+                .updatedAtMs = updatedAtMs,
+            };
+            if (const auto existing = byId.find(entry.hitId); existing != byId.end()) {
+                *existing->second = std::move(entry);
+            } else {
+                while (ordered.size() >= kMaxQueueEntries) {
+                    byId.erase(ordered.front().hitId);
+                    ordered.pop_front();
+                }
+                const auto inserted = ordered.insert(ordered.end(), std::move(entry));
+                byId.emplace(inserted->hitId, inserted);
+            }
+        } catch (const Json::exception&) {
+            continue;
+        }
+    }
+    std::vector<QueueEntry> entries;
+    entries.reserve(ordered.size());
+    for (auto& entry : ordered)
+        entries.push_back(std::move(entry));
+    return entries;
+}
+
+Outcome<void> saveMirrorQueue(const fs::path& corpus, const std::vector<QueueEntry>& entries) {
+    const auto path = mirrorQueuePath(corpus);
+    if (platform::isLink(corpus) || platform::isLink(path))
+        return std::unexpected(
+            Failure{"invalid_corpus", "mirror-queue.jsonl must not be a symbolic link."});
+    std::error_code mkEc;
+    fs::create_directories(corpus, mkEc);
+    if (mkEc || platform::isLink(corpus))
+        return std::unexpected(
+            Failure{"invalid_corpus", "Could not prepare corpus directory for mirror queue."});
+
+    std::string payload;
+    payload.reserve(entries.size() * 256);
+    for (const auto& entry : entries) {
+        Json row = {
+            {"hit_id", entry.hitId},
+            {"hit", entry.hit},
+            {"reason", entry.reason},
+            {"attempts", entry.attempts},
+            {"updated_at_ms", entry.updatedAtMs},
+        };
+        payload += row.dump(-1, ' ', false, Json::error_handler_t::replace);
+        payload.push_back('\n');
+    }
+
+    platform::StagedFile staged(corpus, ".mirror-queue-", payload);
+    if (!staged.ready() || platform::isLink(path) || !staged.replace(path))
+        return std::unexpected(
+            Failure{"invalid_corpus", "Could not atomically write mirror-queue.jsonl."});
+    static_cast<void>(platform::syncDirectory(corpus));
+    return {};
+}
 } // namespace
 
 bool mirrors() {
@@ -287,6 +510,145 @@ Outcome<std::string> mirror(const LocalPolicy& policy, const Json& hit, Provider
     return std::unexpected(unusable);
 }
 
+void enqueueMirrorRetry(const std::filesystem::path& corpus, const Json& hit,
+                        std::string_view reason) try {
+    const auto hitId = hitIdOf(hit);
+    if (hitId.empty())
+        return;
+    const std::lock_guard lock(mirrorQueueMutex());
+    std::optional<platform::DirectoryLock> dirLock;
+    if (!acquireQueueLock(corpus, dirLock))
+        return;
+    auto loaded = loadMirrorQueue(corpus);
+    if (!loaded)
+        return;
+    auto& entries = *loaded;
+    const auto it = std::ranges::find_if(
+        entries, [&](const QueueEntry& entry) { return entry.hitId == hitId; });
+    if (it != entries.end()) {
+        ++it->attempts;
+        it->reason = std::string(reason);
+        it->hit = hit;
+        it->updatedAtMs = nowMs();
+        if (it->attempts >= kMaxQueueAttempts)
+            entries.erase(it);
+    } else {
+        while (entries.size() >= kMaxQueueEntries)
+            entries.erase(entries.begin());
+        entries.push_back(QueueEntry{
+            .hitId = hitId,
+            .hit = hit,
+            .reason = std::string(reason),
+            .attempts = 1,
+            .updatedAtMs = nowMs(),
+        });
+    }
+    static_cast<void>(saveMirrorQueue(corpus, entries));
+} catch (const std::exception&) {
+    // Best-effort durable enqueue; never crash background mirror worker.
+}
+
+Outcome<Json> mirrorQueueStatus(const std::filesystem::path& corpus) try {
+    const std::lock_guard lock(mirrorQueueMutex());
+    auto loaded = loadMirrorQueue(corpus);
+    if (!loaded)
+        return std::unexpected(loaded.error());
+    return Json{
+        {"pending", loaded->size()},
+        {"path", mirrorQueuePath(corpus).string()},
+    };
+} catch (const std::exception&) {
+    return std::unexpected(kInvalidCorpus);
+}
+
+Outcome<Json> drainMirrorQueue(const LocalPolicy& policy, std::size_t limit,
+                               std::stop_token stop) try {
+    if (offlineMode() || !permitted(Permission::Providers))
+        return std::unexpected(Failure{
+            "provider_disabled",
+            "External providers are disabled. Enable providers and disable offline_mode to drain "
+            "the mirror queue."});
+
+    std::vector<QueueEntry> entries;
+    {
+        const std::lock_guard lock(mirrorQueueMutex());
+        auto loaded = loadMirrorQueue(policy.corpus);
+        if (!loaded)
+            return std::unexpected(loaded.error());
+        entries = std::move(*loaded);
+    }
+    if (entries.empty() || limit == 0)
+        return Json{{"mirrored", 0}, {"remaining", entries.size()}, {"failed", 0}};
+
+    std::size_t mirroredCount = 0;
+    std::size_t failedCount = 0;
+    std::size_t processed = 0;
+    std::unordered_set<std::string> removeIds;
+    std::unordered_map<std::string, QueueEntry> updatedEntries;
+
+    for (auto& entry : entries) {
+        if (processed >= limit || stop.stop_requested())
+            break;
+        ++processed;
+        const auto result = mirror(policy, entry.hit, {stop, Clock::now() + 60s});
+        if (result) {
+            ++mirroredCount;
+            removeIds.insert(entry.hitId);
+        } else if (stop.stop_requested() ||
+                   std::string_view(result.error().code) == "cancelled") {
+            break;
+        } else {
+            ++failedCount;
+            if (isTransientMirrorError(result.error().code)) {
+                ++entry.attempts;
+                entry.reason = result.error().code;
+                entry.updatedAtMs = nowMs();
+                if (entry.attempts < kMaxQueueAttempts)
+                    updatedEntries.insert_or_assign(entry.hitId, std::move(entry));
+                else
+                    removeIds.insert(entry.hitId);
+            } else {
+                removeIds.insert(entry.hitId);
+            }
+        }
+    }
+
+    std::size_t remainingCount = 0;
+    {
+        const std::lock_guard lock(mirrorQueueMutex());
+        std::optional<platform::DirectoryLock> dirLock;
+        if (!acquireQueueLock(policy.corpus, dirLock, stop))
+            return std::unexpected(
+                Failure{"invalid_corpus", "Could not lock corpus directory to update mirror queue."});
+        auto latest = loadMirrorQueue(policy.corpus);
+        if (!latest)
+            return std::unexpected(latest.error());
+        std::vector<QueueEntry> merged;
+        merged.reserve(latest->size());
+        for (auto& current : *latest) {
+            if (removeIds.contains(current.hitId))
+                continue;
+            if (const auto upd = updatedEntries.find(current.hitId); upd != updatedEntries.end()) {
+                current.attempts = std::max(current.attempts, upd->second.attempts);
+                current.reason = upd->second.reason;
+                current.updatedAtMs = std::max(current.updatedAtMs, upd->second.updatedAtMs);
+            }
+            merged.push_back(std::move(current));
+        }
+        remainingCount = merged.size();
+        if (auto saved = saveMirrorQueue(policy.corpus, merged); !saved)
+            return std::unexpected(saved.error());
+    }
+
+    return Json{
+        {"mirrored", mirroredCount},
+        {"remaining", remainingCount},
+        {"failed", failedCount},
+    };
+} catch (const std::exception&) {
+    return std::unexpected(kInvalidCorpus);
+}
+
 Mirror::Mirror(const LocalPolicy& policy)
     : policy_(policy), worker_([this](const std::stop_token& stop) { run(stop); }) {}
 
@@ -307,7 +669,9 @@ void Mirror::run(const std::stop_token& stop) {
         waiting_.pop_front();
         lock.unlock();
         try {
-            static_cast<void>(mirror(policy_, hit, {stop, Clock::now() + 60s}));
+            if (const auto result = mirror(policy_, hit, {stop, Clock::now() + 60s});
+                !result && isTransientMirrorError(result.error().code))
+                enqueueMirrorRetry(policy_.corpus, hit, result.error().code);
         } catch (const std::exception&) {
             // The next result may still work.
         }

@@ -12,6 +12,7 @@
 #include <paperbridge/app/platform.hpp>
 #include <paperbridge/app/policy.hpp>
 #include <paperbridge/app/providers.hpp>
+#include <paperbridge/app/settings.hpp>
 
 namespace paperbridge {
 namespace {
@@ -43,6 +44,62 @@ constexpr Failure disabled{"provider_disabled",
 constexpr Failure unavailable{"provider_unavailable", "Provider request failed. Retry later."};
 constexpr Failure invalid{"invalid_response", "Expected bounded provider JSON."};
 
+bool isFixtureMode() noexcept {
+    return std::getenv("PAPERBRIDGE_PROVIDER_FIXTURE_PORT") != nullptr;
+}
+
+std::string mirrorEnvName(Provider source) {
+    std::string env = "PAPERBRIDGE_MIRROR_";
+    for (const char c : std::string_view(adapter(source).name))
+        env += c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
+    return env;
+}
+
+bool hasProviderMirror(Provider source) {
+    const auto env = mirrorEnvName(source);
+    const auto* mirror = std::getenv(env.c_str());
+    return mirror != nullptr && *mirror != '\0';
+}
+
+bool isLoopbackMirror(std::string_view url) {
+    std::string_view rest;
+    if (url.starts_with("http://127.0.0.1:"))
+        rest = url.substr(std::string_view("http://127.0.0.1:").size());
+    else if (url.starts_with("http://[::1]:"))
+        rest = url.substr(std::string_view("http://[::1]:").size());
+    else
+        return false;
+    const auto slash = rest.find('/');
+    const auto portPart = slash == rest.npos ? rest : rest.substr(0, slash);
+    if (portPart.empty() || portPart.front() == '0')
+        return false;
+    unsigned port{};
+    const auto [end, ec] =
+        std::from_chars(portPart.data(), portPart.data() + portPart.size(), port);
+    return ec == std::errc{} && end == portPart.data() + portPart.size() && port > 0 &&
+           port <= 65535;
+}
+
+Outcome<std::string> validateMirrorUrl(std::string_view raw) {
+    std::string url(raw);
+    if (url.empty() || url.size() > 2048 ||
+        std::ranges::any_of(url, [](unsigned char c) { return c <= 0x20 || c >= 0x7F; }) ||
+        url.contains('\\') || url.contains('?') || url.contains('#') || url.contains("/../") ||
+        url.ends_with("/.."))
+        return std::unexpected(
+            Failure{"invalid_configuration",
+                    "Provider mirror URL must be an HTTPS or loopback HTTP origin without "
+                    "query, fragment, or whitespace."});
+    while (url.ends_with('/'))
+        url.pop_back();
+    if (!isHttpsEndpoint(url) && !isLoopbackMirror(url))
+        return std::unexpected(
+            Failure{"invalid_configuration",
+                    "Provider mirror URL must be an HTTPS endpoint or http://127.0.0.1:<port> "
+                    "or http://[::1]:<port>."});
+    return url;
+}
+
 Outcome<std::string> origin(Provider source) {
     if (!permitted(Permission::Providers))
         return std::unexpected(disabled);
@@ -55,6 +112,9 @@ Outcome<std::string> origin(Provider source) {
                 Failure{"invalid_configuration", "Expected a numeric provider fixture port."});
         return "http://127.0.0.1:" + std::to_string(port) + "/" + adapter(source).name;
     }
+    const auto env = mirrorEnvName(source);
+    if (const auto* mirror = std::getenv(env.c_str()); mirror && *mirror != '\0')
+        return validateMirrorUrl(mirror);
     return adapter(source).origin;
 }
 
@@ -174,9 +234,8 @@ Outcome<std::string> identified(Provider source, std::string path, bool fixture,
     return path;
 }
 
-Outcome<std::string> providerKey(Provider source, const std::string& base) {
-    auto key =
-        providerCredential(adapter(source).credential, base.starts_with("http://127.0.0.1:"));
+Outcome<std::string> providerKey(Provider source, bool fixture) {
+    auto key = providerCredential(adapter(source).credential, fixture);
     if (!key)
         return std::unexpected(Failure{"invalid_configuration", key.error()});
     if (key->empty())
@@ -324,11 +383,12 @@ Outcome<std::string> fetchNetwork(Provider source, const std::string& path, Prov
     auto base = origin(source);
     if (!base)
         return std::unexpected(base.error());
+    const bool fixture = isFixtureMode();
     const auto& entry = adapter(source);
     std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(nullptr,
                                                                         curl_slist_free_all);
     if (entry.auth != ProviderAuth::None) {
-        auto key = providerKey(source, *base);
+        auto key = providerKey(source, fixture);
         if (!key)
             return std::unexpected(key.error());
         credential = std::move(*key);
@@ -340,26 +400,27 @@ Outcome<std::string> fetchNetwork(Provider source, const std::string& path, Prov
     if (!post.empty() && (source != Provider::Core || path != "/search/works" || !headers ||
                           !curl_slist_append(headers.get(), "Content-Type: application/json")))
         return std::unexpected(invalid);
-    const auto full = identified(source, path, base->starts_with("http://127.0.0.1:"), credential);
+    const auto full = identified(source, path, fixture, credential);
     if (!full)
         return std::unexpected(full.error());
     auto ms = std::chrono::ceil<std::chrono::milliseconds>(budget.deadline - Clock::now()).count();
     if (ms <= 0)
         return std::unexpected(kTimeout);
-    const auto url =
-        pdf && !base->starts_with("http://127.0.0.1:") ? "https://arxiv.org" + path : *base + *full;
+    const bool mirrored = !fixture && hasProviderMirror(source);
+    const auto url = pdf && !fixture && !mirrored ? "https://arxiv.org" + path : *base + *full;
     if (RoutedRequest::originOpen(url))
         return std::unexpected(
             Failure{"provider_circuit_open",
                     "Provider temporarily backed off after repeated failures or rate limits."});
     const long connectMs = static_cast<long>(std::min<long long>(ms, 2000LL));
+    const auto proxy = configuredProxy();
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> client(curl_easy_init(), curl_easy_cleanup);
     auto* handle = client.get();
     Response response{{}, (pdf ? 64uz : 4uz) * 1024 * 1024, handle};
     if (!handle || curl_easy_setopt(handle, CURLOPT_URL, url.c_str()) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers.get()) != CURLE_OK ||
         (!post.empty() && curl_easy_setopt(handle, CURLOPT_POSTFIELDS, post.c_str()) != CURLE_OK) ||
-        curl_easy_setopt(handle, CURLOPT_PROXY, "") != CURLE_OK ||
+        curl_easy_setopt(handle, CURLOPT_PROXY, proxy.c_str()) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 0L) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_USERAGENT, "paperbridge-cpp/0.1") != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT_MS, connectMs) != CURLE_OK ||
@@ -484,7 +545,7 @@ Outcome<void> checkProviderKey(Provider source) {
         return std::unexpected(base.error());
     if (adapter(source).auth == ProviderAuth::None)
         return {};
-    if (const auto key = providerKey(source, *base); !key)
+    if (const auto key = providerKey(source, isFixtureMode()); !key)
         return std::unexpected(key.error());
     return {};
 }

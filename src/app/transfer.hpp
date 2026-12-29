@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 #include <stop_token>
+#include <string>
 #include <string_view>
 #include <curl/curl.h>
 #include <paperbridge/app/outcome.hpp>
@@ -32,5 +33,6 @@ private:
 };
 [[nodiscard]] std::optional<Failure> detectInterstitial(long status, std::string_view contentType,
                                                         std::string_view body, bool cfMitigated);
+[[nodiscard]] std::string configuredProxy();
 [[nodiscard]] nlohmann::json routerSnapshot();
 } // namespace paperbridge

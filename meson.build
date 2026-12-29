@@ -115,6 +115,7 @@ test('update', python, args: ['-B', files('tests/cpp/update.py'), candidate])
 test('completions', python, args: ['-B', files('tests/cpp/completions.py'), candidate])
 test('browser commands', python, args: ['-B', files('tests/cpp/browser.py'), candidate], timeout: 90)
 test('paper commands', python, args: ['-B', files('tests/cpp/papers.py'), candidate], timeout: 90)
+test('offline resilience', python, args: ['-B', files('tests/cpp/offline_resilience.py'), candidate], timeout: 60)
 test('library changes', python, args: ['-B', files('tests/cpp/writes.py'), candidate])
 saved = 'tests/fixtures/rust-2.5.0/'
 test('Rust answers', python, args: ['-B', files('scripts/dev/mcp_parity.py'), '--writes', files(saved + 'mcp.json.gz'), candidate,

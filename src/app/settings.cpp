@@ -134,6 +134,7 @@ std::span<const Setting> settings() {
         {"grobid_auto_spawn", Switch, "false", false},
         {"grobid_image", Text, "lfoppiano/grobid:0.8.1", false},
         {"grobid_timeout_secs", Number, "120", false},
+        {"http_proxy", Text, nullptr, true},
         {"grimmory_opds_url", Text, nullptr, true},
         {"grimmory_snapshot_dir", Path, nullptr, false}};
     return all;
@@ -279,6 +280,43 @@ const char* valueProblem(const Setting& setting, const std::string& value) {
                  value.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
                                          "0123456789._:/@-") != value.npos))
                 return "Use the name of a Docker image.";
+            if (setting.name == "http_proxy") {
+                const auto sep = value.find("://");
+                const bool validScheme =
+                    value.starts_with("http://") || value.starts_with("https://") ||
+                    value.starts_with("socks5://") || value.starts_with("socks5h://");
+                const bool validChars = std::ranges::all_of(
+                    value, [](unsigned char c) { return c >= 0x21 && c <= 0x7E; });
+                if (!validScheme || sep + 3 >= value.size() || value.size() > 512 || !validChars ||
+                    value.contains('?') || value.contains('#'))
+                    return "Use an http://, https://, socks5://, or socks5h:// proxy URL up to "
+                           "512 printable ASCII characters without spaces.";
+                const std::string_view rest = std::string_view(value).substr(sep + 3);
+                const auto slash = rest.find('/');
+                auto authority = slash == rest.npos ? rest : rest.substr(0, slash);
+                if (const auto at = authority.rfind('@'); at != authority.npos) {
+                    if (authority.find('@') != at)
+                        return "Use an http://, https://, socks5://, or socks5h:// proxy URL up to "
+                               "512 printable ASCII characters without spaces.";
+                    authority.remove_prefix(at + 1);
+                }
+                if (authority.empty())
+                    return "Use an http://, https://, socks5://, or socks5h:// proxy URL up to "
+                           "512 printable ASCII characters without spaces.";
+                std::string_view host = authority;
+                if (authority.starts_with('[')) {
+                    const auto close = authority.find(']');
+                    if (close == authority.npos || close <= 1)
+                        return "Use an http://, https://, socks5://, or socks5h:// proxy URL up to "
+                               "512 printable ASCII characters without spaces.";
+                    host = authority.substr(1, close - 1);
+                } else if (const auto colon = authority.find(':'); colon != authority.npos) {
+                    host = authority.substr(0, colon);
+                }
+                if (host.empty())
+                    return "Use an http://, https://, socks5://, or socks5h:// proxy URL up to "
+                           "512 printable ASCII characters without spaces.";
+            }
             return nullptr;
     }
     return nullptr;
