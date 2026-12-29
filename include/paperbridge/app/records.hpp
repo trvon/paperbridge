@@ -36,6 +36,8 @@ struct QuoteRequest {
 
 // Verifies corpus.json records against stored files/text blobs and detects orphan files.
 [[nodiscard]] Outcome<nlohmann::json> verifyCorpus(const std::filesystem::path& root);
+// Recovers valid orphan PDFs into corpus.json + FTS5 and prunes invalid non-PDF/orphan text files.
+[[nodiscard]] Outcome<nlohmann::json> repairCorpus(const std::filesystem::path& root);
 // Exports stored PDFs into a Grimmory-friendly directory tree:
 // <outDir>/<A-Z|0-9>/<Author> - <Title> [<id>].pdf
 [[nodiscard]] Outcome<nlohmann::json> exportGrimmoryTree(const std::filesystem::path& root,

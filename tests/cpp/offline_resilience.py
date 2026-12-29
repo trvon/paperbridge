@@ -139,6 +139,26 @@ class OfflineResilience(unittest.TestCase):
         self.assertEqual(restored["verified"], 1)
         self.assertTrue(key)
 
+        # --repair recovers valid orphan PDF and prunes invalid HTML orphan.
+        junk_orphan = self.root / "files/ff/junk_html.pdf"
+        junk_orphan.write_bytes(b"<html><body>403 Forbidden</body></html>")
+        valid_orphan = self.root / "files/ff/valid_orphan.pdf"
+        valid_orphan.write_bytes(
+            (
+                ROOT / "tests/fixtures/pdf/arxiv_1408_5939_planar_subgraphs.pdf"
+            ).read_bytes()
+        )
+        repaired = self.call("papers", "verify", "--repair")
+        self.assertTrue(repaired["ok"])
+        self.assertEqual(repaired["repair"]["recovered"], 1)
+        self.assertEqual(repaired["repair"]["pruned_invalid"], 1)
+        self.assertEqual(repaired["repair"]["failed"], 0)
+        self.assertEqual(repaired["orphan_files"], [])
+        self.assertEqual(repaired["papers"], 2)
+        self.assertEqual(repaired["verified"], 2)
+        self.assertFalse(junk_orphan.exists())
+        self.assertFalse(valid_orphan.exists())
+
     def test_export_grimmory_sharding_copy_hardlink_and_conflicts(self):
         id_a, paper_a = self.add_pdf(
             "a.pdf",

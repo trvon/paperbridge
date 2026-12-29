@@ -1,8 +1,10 @@
+#include "pages.hpp"
 #include <nlohmann/json.hpp>
 #include <paperbridge/app/corpus.hpp>
 #include <paperbridge/app/discovery.hpp>
 #include <paperbridge/app/identity.hpp>
 #include <paperbridge/app/import.hpp>
+#include <paperbridge/app/pdf.hpp>
 #include <paperbridge/app/platform.hpp>
 #include <paperbridge/app/providers.hpp>
 #include <paperbridge/app/records.hpp>
@@ -546,6 +548,218 @@ Outcome<Json> verifyCorpus(const fs::path& root) try {
     if (damaged > 0)
         result["damaged_records"] = damaged;
     return result;
+} catch (const Json::exception&) {
+    return std::unexpected(kInvalidCorpus);
+}
+
+namespace {
+struct InferredMeta {
+    std::string title;
+    std::string arxivId;
+    std::string doi;
+};
+
+InferredMeta inferMetadataFromText(std::string_view fulltext, std::string_view fallbackId) {
+    InferredMeta out;
+    const auto head = fulltext.substr(0, std::min<std::size_t>(fulltext.size(), 4096));
+
+    // Extract arXiv ID (e.g. arXiv:2401.12345 or arXiv:2401.12345v2)
+    auto findCaseInsensitive = [](std::string_view hay, std::string_view needle) -> std::size_t {
+        for (std::size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+            bool match = true;
+            for (std::size_t j = 0; j < needle.size(); ++j) {
+                if (std::tolower(static_cast<unsigned char>(hay[i + j])) !=
+                    std::tolower(static_cast<unsigned char>(needle[j]))) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match)
+                return i;
+        }
+        return hay.npos;
+    };
+    if (const auto pos = findCaseInsensitive(head, "arxiv:"); pos != head.npos) {
+        std::size_t start = pos + 6;
+        while (start < head.size() && head[start] == ' ')
+            ++start;
+        std::size_t end = start;
+        while (end < head.size() &&
+               (std::isdigit(static_cast<unsigned char>(head[end])) || head[end] == '.' ||
+                head[end] == 'v' || head[end] == 'V'))
+            ++end;
+        const auto cand = head.substr(start, end - start);
+        if (cand.size() >= 9 && cand[4] == '.') {
+            const auto vPos = cand.find_first_of("vV");
+            out.arxivId = std::string(vPos == cand.npos ? cand : cand.substr(0, vPos));
+        }
+    }
+
+    // Extract DOI (10.NNNN/...)
+    for (std::size_t pos = head.find("10."); pos != head.npos; pos = head.find("10.", pos + 3)) {
+        if (pos > 0 && std::isalnum(static_cast<unsigned char>(head[pos - 1])))
+            continue;
+        std::size_t end = pos + 3;
+        while (end < head.size() && std::isdigit(static_cast<unsigned char>(head[end])))
+            ++end;
+        if (end - (pos + 3) < 4 || end >= head.size() || head[end] != '/')
+            continue;
+        ++end;
+        while (end < head.size()) {
+            const unsigned char c = static_cast<unsigned char>(head[end]);
+            if (c <= 0x20 || c >= 0x7F || std::string_view("<>\"'{}|\\^`[]()").contains(static_cast<char>(c)))
+                break;
+            ++end;
+        }
+        auto cand = std::string(head.substr(pos, end - pos));
+        while (!cand.empty() && std::string_view(".,;:").contains(cand.back()))
+            cand.pop_back();
+        if (const auto norm = normalizedDoi(cand); !norm.empty()) {
+            out.doi = norm;
+            break;
+        }
+    }
+
+    // Extract first plausible title line from page 1
+    std::size_t lineStart = 0;
+    std::size_t linesSeen = 0;
+    while (lineStart < head.size() && linesSeen < 25) {
+        const auto nl = head.find_first_of("\r\n\f", lineStart);
+        auto line = head.substr(lineStart, nl == head.npos ? head.size() - lineStart : nl - lineStart);
+        lineStart = nl == head.npos ? head.size() : nl + 1;
+        while (!line.empty() && std::isspace(static_cast<unsigned char>(line.front())))
+            line.remove_prefix(1);
+        while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back())))
+            line.remove_suffix(1);
+        if (line.empty())
+            continue;
+        ++linesSeen;
+        if (line.size() < 8 || line.size() > 220)
+            continue;
+        std::string lower;
+        lower.reserve(line.size());
+        for (unsigned char c : line)
+            lower.push_back(static_cast<char>(std::tolower(c)));
+        if (lower.starts_with("arxiv:") || lower.starts_with("http://") ||
+            lower.starts_with("https://") || lower.starts_with("published as ") ||
+            lower.starts_with("preprint") || lower.starts_with("proceedings of ") ||
+            (lower.starts_with("the ") && lower.contains("conference on ")) ||
+            lower.contains("@"))
+            continue;
+        const auto alphaCount = std::ranges::count_if(
+            line, [](unsigned char c) { return std::isalpha(c) != 0; });
+        if (alphaCount < 6)
+            continue;
+        out.title = std::string(line);
+        break;
+    }
+    if (out.title.empty())
+        out.title = "Recovered paper " + std::string(fallbackId);
+    return out;
+}
+} // namespace
+
+Outcome<Json> repairCorpus(const fs::path& root) try {
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    auto initial = verifyCorpus(root);
+    if (!initial)
+        return std::unexpected(initial.error());
+
+    const auto filesBase = (root / "files").lexically_normal();
+    const auto textBase = (root / "text").lexically_normal();
+    std::size_t recovered = 0;
+    std::size_t prunedInvalid = 0;
+    std::size_t prunedText = 0;
+    std::size_t failed = 0;
+
+    for (const auto& orphanVal : initial->at("orphan_files")) {
+        const fs::path path(orphanVal.get<std::string>());
+        if (platform::isLink(path)) {
+            ++failed;
+            continue;
+        }
+        std::error_code stEc;
+        const auto status = fs::symlink_status(path, stEc);
+        if (stEc || !fs::is_regular_file(status))
+            continue;
+
+        const auto normPath = path.lexically_normal();
+        const auto normStr = normPath.string();
+        const auto textPrefix = textBase.string() + fs::path::preferred_separator;
+        if (normStr.starts_with(textPrefix)) {
+            std::error_code rmEc;
+            if (fs::remove(normPath, rmEc) && !rmEc)
+                ++prunedText;
+            else
+                ++failed;
+            continue;
+        }
+        const auto filesPrefix = filesBase.string() + fs::path::preferred_separator;
+        if (!normStr.starts_with(filesPrefix))
+            continue;
+
+        auto bytes = loadFile(normPath);
+        if (!bytes || !pages::pdfProblem(*bytes).empty()) {
+            std::error_code rmEc;
+            if (fs::remove(normPath, rmEc) && !rmEc)
+                ++prunedInvalid;
+            else
+                ++failed;
+            continue;
+        }
+
+        const auto hash = contentHash(*bytes);
+        const auto shortId = hash.substr(0, 12);
+        std::string extractedText;
+        if (auto textRes = extractPdf(*bytes, {}, Clock::now() + 10s); textRes)
+            extractedText = std::move(*textRes);
+        const auto inferred = inferMetadataFromText(extractedText, shortId);
+
+        ImportRequest req;
+        req.bytes = std::move(*bytes);
+        req.name = "paper.pdf";
+        req.metadata["title"] = inferred.title;
+        req.metadata["license"] = "unknown";
+        if (!inferred.arxivId.empty())
+            req.metadata["arxiv_id"] = inferred.arxivId;
+        if (!inferred.doi.empty())
+            req.metadata["doi"] = inferred.doi;
+        req.fulltext = true;
+        req.deadline = Clock::now() + 20s;
+
+        auto saved = importPaper(root, req);
+        if (!saved) {
+            req.fulltext = false;
+            req.deadline = Clock::now() + 20s;
+            saved = importPaper(root, req);
+        }
+        if (!saved) {
+            ++failed;
+            continue;
+        }
+        const auto canonicalPath =
+            (root / "files" / hash.substr(0, 2) / (hash + ".pdf")).lexically_normal();
+        if (normPath != canonicalPath) {
+            std::error_code rmEc;
+            fs::remove(normPath, rmEc);
+        }
+        ++recovered;
+    }
+
+    if (recovered > 0)
+        static_cast<void>(indexStored(root));
+
+    auto after = verifyCorpus(root);
+    if (!after)
+        return std::unexpected(after.error());
+    (*after)["repair"] = {
+        {"recovered", recovered},
+        {"pruned_invalid", prunedInvalid},
+        {"pruned_text", prunedText},
+        {"failed", failed},
+    };
+    return after;
 } catch (const Json::exception&) {
     return std::unexpected(kInvalidCorpus);
 }

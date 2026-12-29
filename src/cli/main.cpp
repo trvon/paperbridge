@@ -594,6 +594,9 @@ int main(int argc, char** argv) {
     auto* reindex = command(papers, "reindex", "Rebuild the full-text index of stored papers");
     auto* corpusStatus = command(papers, "status", "Count stored papers");
     auto* verify = command(papers, "verify", "Verify stored files against their BLAKE3 hashes");
+    bool verifyRepair = false;
+    verify->add_flag("--repair", verifyRepair,
+                     "Recover valid orphan PDFs into corpus.json and prune invalid orphan files");
     auto* merge = command(papers, "merge", "Merge papers from another corpus into this one");
     std::string mergeSrc;
     merge->add_option("SRC", mergeSrc, "Source corpus directory")->required();
@@ -894,7 +897,8 @@ int main(int argc, char** argv) {
             return exportPapers(*policy, id, json || format == "json");
         }
         if (*verify) {
-            auto checked = verifyCorpus(policy->corpus);
+            auto checked =
+                verifyRepair ? repairCorpus(policy->corpus) : verifyCorpus(policy->corpus);
             if (!checked)
                 return report(checked.error(), json);
             if (json) {
@@ -907,6 +911,14 @@ int main(int argc, char** argv) {
                 const auto missingTextCount = checked->at("missing_text").size();
                 const auto orphanCount = checked->at("orphan_files").size();
                 std::cout << "Verified " << verifiedCount << " of " << papersCount << " papers.\n";
+                if (checked->contains("repair") && checked->at("repair").is_object()) {
+                    const auto& rep = checked->at("repair");
+                    std::cout << "Repaired: recovered "
+                              << rep.value("recovered", std::size_t{0}) << ", pruned invalid "
+                              << rep.value("pruned_invalid", std::size_t{0}) << ", pruned text "
+                              << rep.value("pruned_text", std::size_t{0}) << ", failed "
+                              << rep.value("failed", std::size_t{0}) << ".\n";
+                }
                 if (missingCount)
                     std::cout << "Missing files: " << missingCount << '\n';
                 if (corruptCount)
