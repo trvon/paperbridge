@@ -155,6 +155,7 @@ Outcome<pages::Page> ask(std::string url, ProviderBudget budget) {
                               .count();
         if (left <= 0)
             return std::unexpected(kTimeout);
+        const long connectMs = static_cast<long>(std::min<long long>(left, 2000LL));
         const auto query = url.find('?');
         const auto address = fixture ? "http://127.0.0.1:" + std::string(fixture) + "/resolver" +
                                            url.substr(std::min(query, url.size()))
@@ -167,6 +168,7 @@ Outcome<pages::Page> ask(std::string url, ProviderBudget budget) {
             curl_easy_setopt(handle, CURLOPT_PROXY, "") != CURLE_OK ||
             curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 0L) != CURLE_OK ||
             curl_easy_setopt(handle, CURLOPT_USERAGENT, "paperbridge-cpp/0.1") != CURLE_OK ||
+            curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT_MS, connectMs) != CURLE_OK ||
             curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, static_cast<long>(left)) != CURLE_OK ||
             curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, receive) != CURLE_OK ||
             curl_easy_setopt(handle, CURLOPT_WRITEDATA, &answer) != CURLE_OK)

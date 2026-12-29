@@ -7,6 +7,7 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <utility>
 #include "transfer.hpp"
 #include <paperbridge/app/grobid.hpp>
 #include <paperbridge/app/identity.hpp>
@@ -21,6 +22,7 @@ using Json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 constexpr Failure unavailable{"library_unavailable", "Check library access and retry."};
 constexpr Failure malformed{"invalid_response", "Expected a Zotero v3 response."};
+thread_local bool* gAuthFailed = nullptr;
 
 struct LibraryBody {
     std::string& data;
@@ -101,11 +103,13 @@ Outcome<long> perform(CURL* handle, const std::string& url, curl_slist* headers,
     auto ms = std::chrono::ceil<std::chrono::milliseconds>(budget.deadline - Clock::now()).count();
     if (ms <= 0)
         return std::unexpected(kTimeout);
+    const long connectMs = static_cast<long>(std::min<long long>(ms, 2000LL));
     LibraryBody sink{body, handle, false};
     if (curl_easy_setopt(handle, CURLOPT_URL, url.c_str()) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_PROXY, "") != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 0L) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers) != CURLE_OK ||
+        curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT_MS, connectMs) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, static_cast<long>(ms)) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION,
                          url.ends_with("/file") ? receive<64 * 1024 * 1024>
@@ -207,6 +211,10 @@ Outcome<std::string> fetch(const LibraryPolicy& policy, const std::string& path,
         } else if (code == 404) {
             return std::unexpected(Failure{
                 "not_found", "Library object unavailable. Check the key and library selection."});
+        } else if (code == 401 || code == 403) {
+            if (gAuthFailed)
+                *gAuthFailed = true;
+            return std::unexpected(unavailable);
         } else if (code != 200)
             return std::unexpected(unavailable);
         else {
@@ -659,13 +667,35 @@ Outcome<Json> executeRead(LibraryRead operation, const Json& args, LibraryBudget
 
 Outcome<Json> readLibrary(LibraryRead operation, const Json& args, LibraryBudget budget) {
     // Pages are tentative until all responses have passed projection and budget checks.
+    const auto savedEndpoint = budget.session.endpoint;
+    const auto savedMode = budget.session.mode;
+    const auto savedCredential = budget.session.credential;
+    auto savedPages = budget.session.pages;
+    bool authFailed = false;
+    struct AuthGuard {
+        bool*& slot;
+        bool* previous;
+        ~AuthGuard() { slot = previous; }
+    } guard{gAuthFailed, std::exchange(gAuthFailed, &authFailed)};
+
     auto result = executeRead(operation, args, budget);
     if (budget.stop.stop_requested())
         result = std::unexpected(kCancelled);
     else if (Clock::now() >= budget.deadline)
         result = std::unexpected(kTimeout);
-    if (!result)
-        budget.session.pages.clear();
+    if (!result) {
+        const std::string_view code = result.error().code;
+        const bool sameSession = budget.session.endpoint == savedEndpoint &&
+                                 budget.session.mode == savedMode &&
+                                 budget.session.credential == savedCredential;
+        const bool transient =
+            !authFailed &&
+            (code == kTimeout.code || code == "rate_limited" || code == unavailable.code);
+        if (transient && sameSession)
+            budget.session.pages = std::move(savedPages);
+        else
+            budget.session.pages.clear();
+    }
     return result;
 }
 

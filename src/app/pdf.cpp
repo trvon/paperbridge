@@ -17,19 +17,8 @@ constexpr Failure failed{"pdf_extraction_failed",
 constexpr Failure oversized{"pdf_too_large",
                             "Use a PDF up to 64 MiB with at most 4 MiB of extracted text."};
 
-} // namespace
-
-Outcome<std::string> extractPdf(std::string_view bytes, std::stop_token stop,
-                                Clock::time_point deadline) {
-    if (stop.stop_requested())
-        return std::unexpected(kCancelled);
-    if (Clock::now() >= deadline)
-        return std::unexpected(kTimeout);
-    if (bytes.size() > 64 * 1024 * 1024)
-        return std::unexpected(oversized);
-    if (!bytes.starts_with("%PDF-"))
-        return std::unexpected(failed);
-    const auto program = pdfExtractor();
+Outcome<std::string> runExtractor(const std::string& program, std::string_view bytes,
+                                  const std::stop_token& stop, Clock::time_point deadline) {
     // Page breaks stay in the text as form feeds. Quotes use them for page numbers.
     auto worker =
         platform::runWorker(program,
@@ -66,5 +55,36 @@ Outcome<std::string> extractPdf(std::string_view bytes, std::stop_token stop,
     if (!checked || output.contains('\0'))
         return std::unexpected(failed);
     return output;
+}
+
+} // namespace
+
+Outcome<std::string> extractPdf(std::string_view bytes, std::stop_token stop,
+                                Clock::time_point deadline) {
+    if (stop.stop_requested())
+        return std::unexpected(kCancelled);
+    if (Clock::now() >= deadline)
+        return std::unexpected(kTimeout);
+    if (bytes.size() > 64 * 1024 * 1024)
+        return std::unexpected(oversized);
+    if (!bytes.starts_with("%PDF-"))
+        return std::unexpected(failed);
+    const auto program = pdfExtractor();
+    auto primary = runExtractor(program, bytes, stop, deadline);
+    if (primary || !program.empty())
+        return primary;
+    const std::string_view code = primary.error().code;
+    if (code != "pdf_extraction_failed" || stop.stop_requested() || Clock::now() >= deadline)
+        return primary;
+    const auto fallbackProgram = platform::findProgram("pdftotext");
+    if (fallbackProgram.empty())
+        return primary;
+    auto fallback = runExtractor(fallbackProgram.string(), bytes, stop, deadline);
+    if (fallback)
+        return fallback;
+    const std::string_view fbCode = fallback.error().code;
+    if (fbCode == "cancelled" || fbCode == "timeout" || fbCode == "pdf_too_large")
+        return fallback;
+    return primary;
 }
 } // namespace paperbridge

@@ -8,6 +8,7 @@
 #include <paperbridge/app/discovery.hpp>
 #include <paperbridge/app/policy.hpp>
 #include <paperbridge/app/providers.hpp>
+#include <paperbridge/app/records.hpp>
 
 namespace paperbridge {
 namespace {
@@ -166,43 +167,69 @@ std::string webLink(const Json& place, const char* name) {
     return link.starts_with("https://") || link.starts_with("http://") ? link : std::string{};
 }
 
-OpenCopy unpaywallCopy(const std::string& doi, const ProviderBudget& budget) try {
+void appendCopy(std::vector<OpenCopy>& copies, const Json& place, const char* name) {
+    auto link = webLink(place, name);
+    if (link.empty())
+        return;
+    if (link.starts_with("http://"))
+        link.insert(4, "s");
+    if (std::ranges::any_of(copies, [&](const OpenCopy& existing) { return existing.url == link; }))
+        return;
+    copies.push_back({std::move(link), field(place, "license")});
+}
+
+void collectUnpaywallCopies(std::vector<OpenCopy>& copies, const std::string& doi,
+                            const ProviderBudget& budget) try {
     const bool fixture = std::getenv("PAPERBRIDGE_PROVIDER_FIXTURE_PORT") != nullptr;
     const auto email = providerCredential("unpaywall_email", fixture);
     if (!email || email->empty())
-        return {};
+        return;
     const auto work =
         providerJson(Provider::Unpaywall,
                      "/" + encodeComponent(doi) + "?email=" + encodeComponent(*email), budget);
     if (!work || normalizedDoi(field(*work, "doi")) != doi)
-        return {};
-    auto places = work->value("oa_locations", Json::array());
-    places.insert(places.begin(), work->value("best_oa_location", Json()));
-    for (const auto& place : places)
-        if (auto link = webLink(place, "url_for_pdf"); !link.empty())
-            return {std::move(link), field(place, "license")};
-    return {};
+        return;
+    if (work->contains("best_oa_location"))
+        appendCopy(copies, work->at("best_oa_location"), "url_for_pdf");
+    if (work->contains("oa_locations") && work->at("oa_locations").is_array())
+        for (const auto& place : work->at("oa_locations"))
+            appendCopy(copies, place, "url_for_pdf");
 } catch (const Json::exception&) {
-    return {};
+}
+
+void collectOpenAlexCopies(std::vector<OpenCopy>& copies, const std::string& doi,
+                           const ProviderBudget& budget) try {
+    if (budget.stop.stop_requested() || Clock::now() >= budget.deadline)
+        return;
+    const auto work =
+        providerJson(Provider::OpenAlex, "/works/https://doi.org/" + encodeComponent(doi), budget);
+    if (!work || normalizedDoi(field(*work, "doi")) != doi)
+        return;
+    if (work->contains("best_oa_location"))
+        appendCopy(copies, work->at("best_oa_location"), "pdf_url");
+    if (work->contains("locations") && work->at("locations").is_array())
+        for (const auto& place : work->at("locations"))
+            appendCopy(copies, place, "pdf_url");
+} catch (const Json::exception&) {
 }
 } // namespace
 
 std::string openAccessPdf(const std::string& doi, ProviderBudget budget) {
-    return unpaywallCopy(doi, budget).url;
+    std::vector<OpenCopy> copies;
+    collectUnpaywallCopies(copies, doi, budget);
+    return copies.empty() ? std::string{} : std::move(copies.front().url);
 }
 
-OpenCopy openAccessCopy(const std::string& doi, ProviderBudget budget) try {
-    if (auto copy = unpaywallCopy(doi, budget); !copy.url.empty())
-        return copy;
-    const auto work =
-        providerJson(Provider::OpenAlex, "/works/https://doi.org/" + encodeComponent(doi), budget);
-    if (!work || normalizedDoi(field(*work, "doi")) != doi)
-        return {};
-    const auto place = work->value("best_oa_location", Json());
-    auto link = webLink(place, "pdf_url");
-    return link.empty() ? OpenCopy{} : OpenCopy{std::move(link), field(place, "license")};
-} catch (const Json::exception&) {
-    return {};
+std::vector<OpenCopy> openAccessCopies(const std::string& doi, ProviderBudget budget) {
+    std::vector<OpenCopy> copies;
+    collectUnpaywallCopies(copies, doi, budget);
+    collectOpenAlexCopies(copies, doi, budget);
+    return copies;
+}
+
+OpenCopy openAccessCopy(const std::string& doi, ProviderBudget budget) {
+    auto copies = openAccessCopies(doi, budget);
+    return copies.empty() ? OpenCopy{} : std::move(copies.front());
 }
 
 Outcome<Json> resolveDoi(const std::string& input, ProviderBudget budget,
@@ -212,8 +239,55 @@ Outcome<Json> resolveDoi(const std::string& input, ProviderBudget budget,
         return std::unexpected(Failure{"invalid_input", "Supply a DOI such as 10.1234/river."});
     auto encoded = encodeComponent(doi);
     auto record = providerJson(Provider::Crossref, "/works/" + encoded, budget);
-    if (!record)
+    if (!record) {
+        const std::string_view code = record.error().code;
+        if (code == "provider_disabled" || code == "provider_unavailable" || code == "timeout" ||
+            code == "provider_circuit_open" || code == "rate_limited" || code == "bot_challenge" ||
+            code == "html_interstitial") {
+            if (const auto policy = resolveLocalPolicy({}); policy) {
+                if (auto local = findPaper(policy->corpus, doi); local && local->is_object() &&
+                                                                 local->contains("paper") &&
+                                                                 local->at("paper").is_object() &&
+                                                                 local->at("paper").contains("metadata") &&
+                                                                 local->at("paper").at("metadata").is_object()) {
+                    const auto& meta = local->at("paper").at("metadata");
+                    Json authors = Json::array();
+                    if (const auto it = meta.find("authors"); it != meta.end() && it->is_array())
+                        for (const auto& a : *it)
+                            if (a.is_string() && !a.get_ref<const std::string&>().empty())
+                                authors.push_back(a);
+                    Json fallback = {{"doi", doi}, {"authors", std::move(authors)}};
+                    auto copyStr = [&](const char* from, const char* to) {
+                        if (const auto it = meta.find(from);
+                            it != meta.end() && it->is_string() &&
+                            !it->get_ref<const std::string&>().empty())
+                            fallback[to] = *it;
+                    };
+                    copyStr("title", "title");
+                    copyStr("venue", "container_title");
+                    copyStr("venue", "journal");
+                    copyStr("volume", "volume");
+                    copyStr("issue", "issue");
+                    copyStr("number", "issue");
+                    copyStr("pages", "page");
+                    copyStr("publisher", "publisher");
+                    copyStr("address", "publisher_location");
+                    copyStr("article_number", "article_number");
+                    copyStr("item_type", "item_type");
+                    copyStr("source_url", "url");
+                    copyStr("abstract_note", "abstract_note");
+                    if (const auto it = meta.find("year"); it != meta.end() && !it->is_null()) {
+                        if (it->is_string() && !it->get_ref<const std::string&>().empty())
+                            fallback["year"] = *it;
+                        else if (it->is_number_integer())
+                            fallback["year"] = std::to_string(it->get<long long>());
+                    }
+                    return fallback;
+                }
+            }
+        }
         return std::unexpected(record.error());
+    }
     const auto& work = record->at("message");
     if (normalizedDoi(field(work, "DOI")) != doi)
         return std::unexpected(malformed);

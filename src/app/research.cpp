@@ -421,7 +421,9 @@ Outcome<std::vector<CachedPaper>> cachedPapers(const fs::path& root, std::stop_t
         for (auto [field, target] : {std::pair{"year", &row.year},
                                      {"venue", &row.venue},
                                      {"source_url", &row.url},
-                                     {"abstract_note", &row.abstractText}}) {
+                                     {"abstract_note", &row.abstractText},
+                                     {"arxiv_id", &row.arxivId},
+                                     {"isbn", &row.isbn}}) {
             if (target == &row.abstractText && !abstracts)
                 continue;
             const auto value = metadata.find(field);
@@ -455,6 +457,12 @@ Json searchResponse(const SearchRequest& request, const SearchPage& page, Search
         if (!paper.doi.empty()) {
             ids["doi"] = paper.doi;
         }
+        if (!paper.arxivId.empty()) {
+            ids["arxiv"] = paper.arxivId;
+        }
+        if (!paper.isbn.empty()) {
+            ids["isbn"] = paper.isbn;
+        }
         // Public match confidence is distinct from the local ordering score.
         double confidence = hit.score;
         if (hit.kind == "tokens")
@@ -481,6 +489,10 @@ Json searchResponse(const SearchRequest& request, const SearchPage& page, Search
             row["cache"] = cacheSummary(paper);
             if (!paper.doi.empty())
                 row["doi"] = paper.doi;
+            if (!paper.arxivId.empty())
+                row["arxiv_id"] = paper.arxivId;
+            if (!paper.isbn.empty())
+                row["isbn"] = paper.isbn;
             if (web(paper.url))
                 row["url"] = paper.url;
             if (auto text = plainAbstract(paper.abstractText); !text.empty()) {
@@ -524,14 +536,45 @@ Outcome<void> annotateCached(const LocalPolicy& policy, Json& page, const Search
         return {};
     }
     std::map<std::string, const CachedPaper*> held;
-    for (const auto& paper : *papers)
+    for (const auto& paper : *papers) {
         if (auto doi = normalizedDoi(paper.doi); !doi.empty())
-            held.try_emplace(std::move(doi), &paper);
+            held.try_emplace("doi:" + doi, &paper);
+        if (auto arxiv = arxivId(paper.arxivId); !arxiv.empty())
+            held.try_emplace("arxiv:" + arxiv, &paper);
+        if (auto isbn = canonicalIsbn(paper.isbn); !isbn.empty())
+            held.try_emplace("isbn:" + isbn, &paper);
+    }
+    constexpr std::string_view preprint = "10.48550/arxiv.";
     for (auto& hit : page.at("hits")) {
-        const auto found = held.find(hit.at("ids").value("doi", ""));
-        if (found == held.end())
+        const auto& ids = hit.at("ids");
+        const CachedPaper* matched = nullptr;
+        if (const auto rawDoi = ids.value("doi", std::string{}); !rawDoi.empty()) {
+            if (const auto doi = normalizedDoi(rawDoi); !doi.empty()) {
+                if (const auto it = held.find("doi:" + doi); it != held.end())
+                    matched = it->second;
+                else if (doi.starts_with(preprint)) {
+                    if (const auto ax = arxivId(std::string_view(doi).substr(preprint.size()));
+                        !ax.empty())
+                        if (const auto axIt = held.find("arxiv:" + ax); axIt != held.end())
+                            matched = axIt->second;
+                }
+            }
+        }
+        if (!matched) {
+            if (const auto rawArxiv = ids.value("arxiv", std::string{}); !rawArxiv.empty())
+                if (const auto ax = arxivId(rawArxiv); !ax.empty())
+                    if (const auto it = held.find("arxiv:" + ax); it != held.end())
+                        matched = it->second;
+        }
+        if (!matched) {
+            if (const auto rawIsbn = ids.value("isbn", std::string{}); !rawIsbn.empty())
+                if (const auto isbn = canonicalIsbn(rawIsbn); !isbn.empty())
+                    if (const auto it = held.find("isbn:" + isbn); it != held.end())
+                        matched = it->second;
+        }
+        if (!matched)
             continue;
-        const auto& paper = *found->second;
+        const auto& paper = *matched;
         hit["ids"]["paper_id"] = paper.id;
         hit["access"]["cached"] = true;
         hit["access"]["full_text"] = paper.fullText;
@@ -753,17 +796,25 @@ Outcome<Json> federatedSearch(const LocalPolicy& policy, const SearchRequest& re
             Failure{"invalid_input",
                     "Use a searchable query up to 2048 bytes and 1..200 results per source."});
     }
-    if (!selection.external.empty()) {
-        if (auto allowed = checkProviderAccess(selection.external.front()); !allowed)
-            return std::unexpected(allowed.error());
-    }
     std::ranges::sort(selection.external);
+    Json ok = Json::array(), failed = Json::array(), skipped = Json::array();
+    std::vector<Provider> activeExternal;
+    if (!selection.external.empty()) {
+        if (auto allowed = checkProviderAccess(selection.external.front()); !allowed) {
+            if (!selection.paperseed && !selection.research && !selection.grimmory)
+                return std::unexpected(allowed.error());
+            for (auto source : selection.external)
+                skipped.push_back(
+                    {{"source", adapter(source).name}, {"reason", allowed.error().code}});
+        } else {
+            activeExternal = selection.external;
+        }
+    }
     std::vector<std::future<Outcome<Json>>> pending;
-    for (auto source : selection.external)
+    for (auto source : activeExternal)
         pending.push_back(std::async(std::launch::async, [&, source] {
             return externalSearch(window, {source}, selection.detail);
         }));
-    Json ok = Json::array(), failed = Json::array(), skipped = Json::array();
     std::vector<std::pair<Json, bool>> pages;
     Identities aliases;
     auto accept = [&](const char* source, Outcome<Json> page, bool local) {
@@ -801,7 +852,7 @@ Outcome<Json> federatedSearch(const LocalPolicy& policy, const SearchRequest& re
         accept("grimmory", catalogSearch(shelf, snapshots), false);
     }
     for (size_t i = 0; i < pending.size(); ++i)
-        accept(adapter(selection.external[i]).name, pending[i].get(), false);
+        accept(adapter(activeExternal[i]).name, pending[i].get(), false);
     if (request.stop.stop_requested())
         return std::unexpected(kCancelled);
     if (ok.empty() && request.expired())

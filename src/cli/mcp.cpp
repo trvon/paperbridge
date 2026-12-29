@@ -940,10 +940,14 @@ Outcome<Json> Tools::run(std::string_view name, const Json& given) {
 
 void Tools::storeFound(
     const std::function<void(const Json& hit, const Outcome<std::string>& id)>& each) {
-    const auto until = SearchRequest::Clock::now() + std::chrono::minutes(1);
-    for (const auto& hit : std::exchange(state->found, {}))
-        if (SearchRequest::Clock::now() < until)
-            each(hit, mirror(state->policy, hit, {{}, until}));
+    const auto sweepDeadline = SearchRequest::Clock::now() + std::chrono::minutes(5);
+    for (const auto& hit : std::exchange(state->found, {})) {
+        const auto now = SearchRequest::Clock::now();
+        if (now >= sweepDeadline)
+            break;
+        const auto hitDeadline = std::min(now + std::chrono::seconds(45), sweepDeadline);
+        each(hit, mirror(state->policy, hit, {{}, hitDeadline}));
+    }
 }
 
 int serveMcp(const LocalPolicy& policy, bool allowGrimmory, McpProfile profile) {

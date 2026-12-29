@@ -34,6 +34,8 @@ struct CachedPaper {
     std::string year{}, venue{}, url{};
     std::string abstractText{}; // Only if the caller asked for abstracts.
     bool yams = false;          // YAMS has it too.
+    std::string arxivId{};
+    std::string isbn{};
 };
 
 struct SearchHit {

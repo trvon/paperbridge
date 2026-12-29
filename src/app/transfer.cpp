@@ -2,9 +2,12 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <condition_variable>
+#include <cstdlib>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <ranges>
 #include <string>
 #include <paperbridge/app/platform.hpp>
 
@@ -17,14 +20,22 @@ using Count = std::uint64_t;
 struct Component {
     Count attempts{}, failures{}, totalQueue{}, maxQueue{}, totalTtfb{}, maxTtfb{};
 };
+struct OriginHealth {
+    unsigned consecutiveFailures{};
+    Clock::time_point openUntil{};
+};
 struct Router {
     std::mutex mutex;
     std::condition_variable_any available;
     std::map<std::string, unsigned> origins;
+    std::map<std::string, OriginHealth> health;
     Count requests{}, attempts{}, retries{}, limited{}, failures{}, active{};
     std::map<std::string, Component> components;
     Json last = nullptr;
 };
+bool circuitBreakerDisabled() noexcept {
+    return std::getenv("PAPERBRIDGE_PROVIDER_FIXTURE_PORT") != nullptr;
+}
 // Lifetime totals for this server process. Component names come only from adapters.
 Router& router() {
     static Router instance;
@@ -160,6 +171,91 @@ CURLcode RoutedRequest::send(CURL* client, std::stop_token stop, Clock::time_poi
         {"queue_ms", queue},
         {"ttfb_ms", ttfb}};
     return result;
+}
+
+bool RoutedRequest::originOpen(std::string_view targetUrl) {
+    if (circuitBreakerDisabled())
+        return false;
+    const auto root = originOf(targetUrl);
+    if (root.empty())
+        return false;
+    auto& state = router();
+    std::lock_guard lock(state.mutex);
+    const auto it = state.health.find(root);
+    return it != state.health.end() && Clock::now() < it->second.openUntil;
+}
+
+void RoutedRequest::recordSuccess(std::string_view targetUrl) {
+    const auto root = originOf(targetUrl);
+    if (root.empty())
+        return;
+    auto& state = router();
+    std::lock_guard lock(state.mutex);
+    state.health.erase(root);
+}
+
+void RoutedRequest::recordFailure(std::string_view targetUrl, Clock::duration cooldown,
+                                  bool immediateOpen) {
+    if (circuitBreakerDisabled())
+        return;
+    const auto root = originOf(targetUrl);
+    if (root.empty())
+        return;
+    auto& state = router();
+    std::lock_guard lock(state.mutex);
+    auto& entry = state.health[root];
+    const auto now = Clock::now();
+    if (entry.consecutiveFailures < 1000)
+        ++entry.consecutiveFailures;
+    if (immediateOpen) {
+        const auto pause = cooldown > Clock::duration::zero() ? cooldown : std::chrono::seconds(30);
+        entry.openUntil = std::max(entry.openUntil, now + pause);
+    } else if (entry.consecutiveFailures >= 3) {
+        const auto pause = cooldown > Clock::duration::zero() ? cooldown : std::chrono::seconds(60);
+        entry.openUntil = std::max(entry.openUntil, now + pause);
+    }
+}
+
+std::optional<Failure> detectInterstitial(long status, std::string_view contentType,
+                                          std::string_view body, bool cfMitigated) {
+    const auto sample = body.substr(0, std::min<std::size_t>(body.size(), 8192));
+    std::string lower;
+    lower.reserve(sample.size());
+    for (unsigned char c : sample)
+        lower.push_back(static_cast<char>(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c));
+
+    auto hasAny = [&](std::initializer_list<std::string_view> markers) {
+        return std::ranges::any_of(markers, [&](std::string_view m) { return lower.contains(m); });
+    };
+
+    std::string lowerType;
+    lowerType.reserve(contentType.size());
+    for (unsigned char c : contentType)
+        lowerType.push_back(static_cast<char>(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c));
+    const auto first = lower.find_first_not_of(" \t\r\n");
+    const auto trimmed =
+        first == lower.npos ? std::string_view{} : std::string_view(lower).substr(first);
+    const bool isHtml = lowerType.contains("text/html") ||
+                        trimmed.starts_with("<!doctype html") || trimmed.starts_with("<html");
+
+    const bool hasBotMarker = hasAny({"just a moment", "attention required", "checking your browser",
+                                      "anubis", "enable javascript", "captcha",
+                                      "verify you are human", "cf-browser-verification",
+                                      "ddos-guard"});
+
+    if ((status == 403 || status == 503) && (cfMitigated || (isHtml && hasBotMarker)))
+        return Failure{"bot_challenge",
+                       "Provider blocked the request with an anti-bot or WAF challenge."};
+
+    if (status == 200) {
+        if (isHtml &&
+            (cfMitigated || hasBotMarker ||
+             hasAny({"sign in", "log in", "login", "access denied", "institutional login",
+                     "shibboleth", "wayf", "interstitial"})))
+            return Failure{"html_interstitial",
+                           "Provider returned an HTML login or challenge page instead of data."};
+    }
+    return std::nullopt;
 }
 
 Json routerSnapshot() {

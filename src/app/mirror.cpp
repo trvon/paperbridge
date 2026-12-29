@@ -88,6 +88,11 @@ Outcome<std::string> download(std::string url, const ProviderBudget& budget) {
     const char* fixture = std::getenv("PAPERBRIDGE_PROVIDER_FIXTURE_PORT");
     if (fixture)
         url = "http://127.0.0.1:" + std::string(fixture) + "/open_access/" + url.substr(8);
+    const auto ms =
+        std::chrono::ceil<std::chrono::milliseconds>(budget.deadline - Clock::now()).count();
+    if (ms <= 0)
+        return std::unexpected(kTimeout);
+    const long connectMs = static_cast<long>(std::min<long long>(ms, 2000LL));
     const std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> client(curl_easy_init(),
                                                                      curl_easy_cleanup);
     auto* handle = client.get();
@@ -100,6 +105,7 @@ Outcome<std::string> download(std::string url, const ProviderBudget& budget) {
         curl_easy_setopt(handle, CURLOPT_MAXREDIRS, 5L) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_PROXY, "") != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_USERAGENT, "paperbridge-cpp/0.1") != CURLE_OK ||
+        curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT_MS, connectMs) != CURLE_OK ||
         (!fixture &&
          curl_easy_setopt(handle, CURLOPT_OPENSOCKETFUNCTION, openPublic) != CURLE_OK) ||
         curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, receive) != CURLE_OK ||
@@ -129,8 +135,30 @@ Outcome<std::string> politeArxivPdf(const std::string& id, const ProviderBudget&
     return bytes;
 }
 
+std::string idString(const Json& hit, const char* key) {
+    const auto ids = hit.find("ids");
+    if (ids == hit.end() || !ids->is_object())
+        return {};
+    const auto it = ids->find(key);
+    return (it != ids->end() && it->is_string()) ? it->get<std::string>() : std::string{};
+}
+
 std::string arxivOf(const Json& hit) {
-    return arxivId(hit.at("ids").value("arxiv", ""));
+    return arxivId(idString(hit, "arxiv"));
+}
+
+std::string pmcidOf(const Json& hit) {
+    const auto raw = idString(hit, "pmcid");
+    if (raw.size() < 4 || !raw.starts_with("PMC") ||
+        raw.find_first_not_of("0123456789", 3) != raw.npos)
+        return {};
+    return raw;
+}
+
+std::string canonicalUrl(std::string url) {
+    if (url.starts_with("http://"))
+        url.insert(4, "s");
+    return url;
 }
 } // namespace
 
@@ -146,15 +174,16 @@ std::vector<Json> mirrorable(const Json& page) {
         if (source == "paperseed" || source == "research" || source == "grimmory" ||
             hit.at("access").value("cached", false))
             continue;
-        if (hit.contains("oa_pdf_url") || !hit.at("ids").value("doi", "").empty() ||
-            !arxivOf(hit).empty())
+        if (hit.contains("oa_pdf_url") || !idString(hit, "doi").empty() ||
+            !arxivOf(hit).empty() || !pmcidOf(hit).empty())
             found.push_back(hit);
     }
     return found;
 }
 
 Outcome<std::string> mirror(const LocalPolicy& policy, const Json& hit, ProviderBudget budget) try {
-    const auto doi = normalizedDoi(hit.at("ids").value("doi", "")), arxiv = arxivOf(hit);
+    const auto doi = normalizedDoi(idString(hit, "doi")), arxiv = arxivOf(hit);
+    const auto pmcid = pmcidOf(hit);
     for (const auto& id : {doi, arxiv.empty() ? arxiv : "arxiv:" + arxiv})
         if (!id.empty())
             if (const auto known = findPaper(policy.corpus, id))
@@ -168,14 +197,49 @@ Outcome<std::string> mirror(const LocalPolicy& policy, const Json& hit, Provider
                     return paper.id;
     auto bytes =
         arxiv.empty() ? Outcome<std::string>(std::unexpected(none)) : politeArxivPdf(arxiv, budget);
+    const std::string triedUrl = canonicalUrl(copy.url);
     if (bytes)
         copy = {}; // The link of the result was not used.
     else if (!copy.url.empty())
         bytes = download(copy.url, budget);
-    if (!bytes && !doi.empty() && !budget.stop.stop_requested()) {
-        copy = openAccessCopy(doi, budget);
-        if (!copy.url.empty())
-            bytes = download(copy.url, budget);
+    if (!bytes && !doi.empty() && !budget.stop.stop_requested() && Clock::now() < budget.deadline) {
+        std::size_t attempts = 0;
+        for (auto& candidate : openAccessCopies(doi, budget)) {
+            if (attempts >= 5)
+                break;
+            if (candidate.url.empty() || canonicalUrl(candidate.url) == triedUrl)
+                continue;
+            if (budget.stop.stop_requested() || Clock::now() >= budget.deadline)
+                break;
+            ++attempts;
+            const ProviderBudget attemptBudget{budget.stop,
+                                               std::min(Clock::now() + 15s, budget.deadline)};
+            auto downloaded = download(candidate.url, attemptBudget);
+            if (downloaded) {
+                bytes = std::move(downloaded);
+                copy = std::move(candidate);
+                break;
+            }
+            bytes = std::move(downloaded);
+            if (std::string_view(bytes.error().code) == "cancelled")
+                break;
+        }
+    }
+    if (!bytes && !pmcid.empty() && !budget.stop.stop_requested() &&
+        Clock::now() < budget.deadline) {
+        auto epmcUrl =
+            "https://europepmc.org/backend/ptpmcrender.fcgi?accid=" + encodeComponent(pmcid) +
+            "&blobtype=pdf";
+        if (epmcUrl != triedUrl) {
+            const ProviderBudget attemptBudget{budget.stop,
+                                               std::min(Clock::now() + 15s, budget.deadline)};
+            if (auto downloaded = download(epmcUrl, attemptBudget); downloaded) {
+                bytes = std::move(downloaded);
+                copy = {std::move(epmcUrl), {}};
+            } else {
+                bytes = std::move(downloaded);
+            }
+        }
     }
     if (!bytes)
         return std::unexpected(bytes.error());
@@ -194,6 +258,8 @@ Outcome<std::string> mirror(const LocalPolicy& policy, const Json& hit, Provider
         metadata["doi"] = doi;
     if (!arxiv.empty())
         metadata["arxiv_id"] = arxiv;
+    if (!pmcid.empty())
+        metadata["pmcid"] = pmcid;
     for (const auto* field : {"authors", "venue"})
         if (hit.contains(field))
             metadata[field] = hit.at(field);

@@ -227,6 +227,13 @@ void removeFiles(const std::vector<fs::path>& files) {
     }
 }
 
+bool isEmptyValue(const Json& value) {
+    return value.is_null() ||
+           (value.is_string() && value.get_ref<const std::string&>().empty()) ||
+           (value.is_array() && value.empty()) ||
+           (value.is_object() && value.empty());
+}
+
 // Reads no files, so equal manifests give equal results.
 Outcome<Merged> mergeRecord(Json manifest, const fs::path& root, const Record& record,
                             const ImportRequest& request) {
@@ -238,12 +245,28 @@ Outcome<Merged> mergeRecord(Json manifest, const fs::path& root, const Record& r
             return std::unexpected(Failure{
                 "id_conflict", "A different stored file already uses this paper ID. Use another "
                                "corpus with --corpus DIR."});
-        for (const auto& [key, value] : request.metadata.items())
-            row->at("paper").at("metadata")[key] = value;
+        auto& existing = row->at("paper").at("metadata");
+        for (const auto& [key, value] : request.metadata.items()) {
+            if (key == "id")
+                continue;
+            const auto current = existing.find(key);
+            const bool hasExisting = current != existing.end() && !isEmptyValue(*current);
+            if (isEmptyValue(value) && hasExisting)
+                continue;
+            if (key == "license" && hasExisting && value.is_string() &&
+                (value == "unknown" || value == "user-owned-private") &&
+                current->is_string() && *current != "unknown" && *current != "user-owned-private")
+                continue;
+            existing[key] = value;
+        }
     } else {
         Json metadata = {{"id", id}};
-        for (const auto* key : {"title", "doi", "arxiv_id", "isbn", "work_type", "authors", "year",
-                                "venue", "abstract_note", "license", "source_url"}) {
+        for (const auto* key : {"title",      "doi",            "arxiv_id",  "isbn",
+                                "work_type",  "item_type",      "authors",   "year",
+                                "venue",      "volume",         "issue",     "number",
+                                "pages",      "publisher",      "address",   "article_number",
+                                "pmid",       "pmcid",          "abstract_note", "license",
+                                "source_url"}) {
             const std::string_view field = key;
             if (request.metadata.contains(key))
                 metadata[key] = request.metadata.at(key);

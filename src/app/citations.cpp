@@ -2,6 +2,7 @@
 #include "citegraph.hpp"
 #include <paperbridge/app/access.hpp>
 #include <paperbridge/app/platform.hpp>
+#include <paperbridge/app/records.hpp>
 
 #include <algorithm>
 #include <charconv>
@@ -48,6 +49,10 @@ Failure unsupported(std::string_view id) {
 bool digits(std::string_view value) {
     return !value.empty() && value.size() <= 12 &&
            value.find_first_not_of("0123456789") == value.npos;
+}
+
+bool hex12(std::string_view value) {
+    return value.size() == 12 && value.find_first_not_of("0123456789abcdef") == value.npos;
 }
 
 // A stop at the end usually comes from the sentence around it, but a few DOIs do have one. The
@@ -101,6 +106,43 @@ Outcome<Subject> subject(std::string_view id) {
                        known == doi ? "" : "doi:" + encodeComponent(known)};
     }
     return std::unexpected(unsupported(id));
+}
+
+Outcome<Subject> resolveSubject(const LocalPolicy& policy, std::string_view raw) {
+    if (raw.starts_with("paperseed:") || hex12(raw)) {
+        if (const auto row = findPaper(policy.corpus, raw);
+            row && row->is_object() && row->contains("paper") && row->at("paper").is_object() &&
+            row->at("paper").contains("metadata") && row->at("paper").at("metadata").is_object()) {
+            const auto& metadata = row->at("paper").at("metadata");
+            auto tryField = [&](const char* field,
+                                std::string_view prefix = {}) -> std::optional<Subject> {
+                const auto it = metadata.find(field);
+                if (it == metadata.end() || it->is_null())
+                    return std::nullopt;
+                std::string value;
+                if (it->is_string())
+                    value = it->get<std::string>();
+                else if (it->is_number_integer())
+                    value = it->dump();
+                else
+                    return std::nullopt;
+                if (value.empty())
+                    return std::nullopt;
+                if (!prefix.empty() && !value.starts_with(prefix))
+                    value.insert(0, prefix);
+                if (auto resolved = subject(value))
+                    return std::move(*resolved);
+                return std::nullopt;
+            };
+            if (auto found = tryField("doi"))
+                return std::move(*found);
+            if (auto found = tryField("arxiv_id"))
+                return std::move(*found);
+            if (auto found = tryField("pmid", "pmid:"))
+                return std::move(*found);
+        }
+    }
+    return subject(raw);
 }
 
 // The IDs that the store knows a paper by. An arXiv DOI is an arXiv ID.
@@ -312,6 +354,8 @@ private:
     }
 
     Json request(const std::string& path) {
+        if (const auto access = checkProviderAccess(service_.provider); !access)
+            throw access.error();
         if (const auto key = checkProviderKey(service_.provider); !key)
             throw key.error();
         for (bool again = false;; again = true) {
@@ -513,14 +557,22 @@ Outcome<Json> citations(const LocalPolicy& policy, const Json& args, ProviderBud
         return std::unexpected(Failure{"invalid_input", "limit must be between 1 and 25."});
     if (offset > 100000)
         return std::unexpected(Failure{"invalid_input", "citation offset must be at most 100000."});
-    const auto id = subject(args.at("hit_id").get_ref<const std::string&>());
+    const auto id = resolveSubject(policy, args.at("hit_id").get_ref<const std::string&>());
     if (!id)
         return std::unexpected(id.error());
-    if (auto allowed = checkProviderAccess(Provider::OpenAlex); !allowed)
-        return std::unexpected(allowed.error());
 
     const bool contexts = !args.value("include", Json::array()).empty();
     const bool refresh = args.value("refresh", false);
+    const auto providerAllowed = checkProviderAccess(Provider::OpenAlex);
+    const auto storePath = platform::dataBase().empty()
+                               ? std::filesystem::path{}
+                               : platform::dataBase() / "paperbridge/citegraph.sqlite";
+    if (!providerAllowed) {
+        std::error_code existsEc;
+        if (refresh || storePath.empty() || !std::filesystem::exists(storePath, existsEc) ||
+            existsEc)
+            return std::unexpected(providerAllowed.error());
+    }
     Json result = {{"hit_id", id->hitId},
                    {"direction", direction},
                    {"limit", limit},
@@ -533,9 +585,7 @@ Outcome<Json> citations(const LocalPolicy& policy, const Json& args, ProviderBud
                    {"coverage", Json::array()},
                    {"diagnostics", Json::object()}};
     std::vector<std::string> notes;
-    CitationGraph graph(platform::dataBase().empty()
-                            ? std::filesystem::path{}
-                            : platform::dataBase() / "paperbridge/citegraph.sqlite");
+    CitationGraph graph(storePath);
     if (!graph.kept())
         notes.push_back("citation_store_unavailable");
 
@@ -577,8 +627,9 @@ Outcome<Json> citations(const LocalPolicy& policy, const Json& args, ProviderBud
             return std::unexpected(kCancelled);
         if (reader.failure) {
             const std::string_view code = reader.failure->code;
-            const bool key = code == "missing_api_key" || code == "invalid_api_key";
-            noteSource(result, key ? "sources_skipped" : "sources_failed", name, code);
+            const bool skipped = code == "missing_api_key" || code == "invalid_api_key" ||
+                                 code == "provider_disabled";
+            noteSource(result, skipped ? "sources_skipped" : "sources_failed", name, code);
         } else
             diagnostics["sources_ok"].push_back(name);
         if (reader.used)
@@ -599,8 +650,11 @@ Outcome<Json> citations(const LocalPolicy& policy, const Json& args, ProviderBud
     }
     if (!notes.empty())
         diagnostics["notes"] = notes;
-    if (!chosen)
+    if (!chosen) {
+        if (!providerAllowed)
+            return std::unexpected(providerAllowed.error());
         return result;
+    }
     if (chosen->capped)
         diagnostics["notes"].push_back("semantic_scholar_offset_cap");
     Json coverage = {{"source", adapter(source).name}, {"generation", chosen->number},

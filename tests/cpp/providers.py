@@ -755,10 +755,18 @@ class Replay(unittest.TestCase):
         )
         self.assertIn("between 1 and 200", reply["error"]["message"])
         del args["cache"]
+        mixed_offline = ref.tool_result(rpc, "search_papers", **args)
+        self.assertEqual(mixed_offline["hits"], page["hits"])
         self.assertEqual(
-            rpc("tools/call", name="search_papers", arguments=args)["result"][
-                "structuredContent"
-            ]["error"],
+            mixed_offline["diagnostics"]["sources_skipped"],
+            [{"source": "crossref", "reason": "provider_disabled"}],
+        )
+        self.assertEqual(
+            rpc(
+                "tools/call",
+                name="search_papers",
+                arguments={"query": "River", "sources": ["crossref"]},
+            )["result"]["structuredContent"]["error"],
             "provider_disabled",
         )
         self.assertFalse(self.calls)

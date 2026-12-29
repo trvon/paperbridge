@@ -4,6 +4,7 @@
 #include <utf8proc.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <memory>
 #include <string_view>
@@ -64,6 +65,81 @@ std::string doiKey(std::string_view value) {
     return std::string(value);
 }
 
+bool digits(std::string_view value) {
+    return !value.empty() && value.find_first_not_of("0123456789") == value.npos;
+}
+
+std::string arxivKey(std::string_view input) {
+    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.front())))
+        input.remove_prefix(1);
+    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.back())))
+        input.remove_suffix(1);
+    std::string lower;
+    lower.reserve(input.size());
+    for (unsigned char c : input)
+        lower.push_back(static_cast<char>(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c));
+    std::string_view value = lower;
+    for (std::string_view prefix : {"arxiv:", "https://arxiv.org/abs/", "http://arxiv.org/abs/",
+                                    "https://arxiv.org/pdf/", "http://arxiv.org/pdf/"}) {
+        if (value.starts_with(prefix)) {
+            value.remove_prefix(prefix.size());
+            break;
+        }
+    }
+    if (value.ends_with(".pdf"))
+        value.remove_suffix(4);
+    const auto v = value.rfind('v');
+    if (v != value.npos && digits(value.substr(v + 1)))
+        value = value.substr(0, v);
+    const auto slash = value.find('/');
+    if (slash != value.npos) {
+        if (!slash || slash > 32 || value.size() != slash + 8 ||
+            !digits(value.substr(slash + 1)) ||
+            !std::isalpha(static_cast<unsigned char>(value[0])) ||
+            value.substr(0, slash).find_first_not_of("abcdefghijklmnopqrstuvwxyz.-") != value.npos)
+            return {};
+    } else if ((value.size() != 9 && value.size() != 10) || value[4] != '.' ||
+               !digits(value.substr(0, 4)) || !digits(value.substr(5)))
+        return {};
+    return std::string(value);
+}
+
+std::string isbnKey(std::string_view input) {
+    std::string value;
+    for (unsigned char c : input) {
+        if (c == '-' || std::isspace(c))
+            continue;
+        value += static_cast<char>(std::toupper(c));
+        if (value.size() > 20)
+            return {};
+    }
+    for (std::string_view prefix : {"ISBN10:", "ISBN13:", "ISBN:", "ISBN"})
+        if (value.starts_with(prefix)) {
+            value.erase(0, prefix.size());
+            break;
+        }
+    if (value.size() == 10) {
+        if (!digits(value.substr(0, 9)) ||
+            (!digits(value.substr(9)) && value.back() != 'X'))
+            return {};
+        int sum = 0;
+        for (int i = 0; i < 10; ++i)
+            sum += (10 - i) * (value[i] == 'X' ? 10 : value[i] - '0');
+        if (sum % 11)
+            return {};
+        value = "978" + value.substr(0, 9);
+    } else if (value.size() != 13 || !digits(value) ||
+               (!value.starts_with("978") && !value.starts_with("979")))
+        return {};
+    int sum = 0;
+    for (int i = 0; i < 12; ++i)
+        sum += (value[i] - '0') * (i % 2 ? 3 : 1);
+    const char check = static_cast<char>('0' + (10 - sum % 10) % 10);
+    if (value.size() == 12)
+        value += check;
+    return value.back() == check ? value : std::string{};
+}
+
 struct Candidate {
     SearchHit hit;
     std::size_t titleLength;
@@ -90,6 +166,12 @@ std::expected<SearchPage, SearchError> searchCache(const SearchRequest& request,
         return std::unexpected(SearchError::InvalidQuery);
     }
     const auto doi = doiKey(folded);
+    constexpr std::string_view preprint = "10.48550/arxiv.";
+    const auto arxiv = doi.starts_with(preprint)
+                           ? arxivKey(std::string_view(doi).substr(preprint.size()))
+                       : doi.empty() ? arxivKey(request.query)
+                                     : std::string{};
+    const auto isbn = doi.empty() && arxiv.empty() ? isbnKey(request.query) : std::string{};
     const auto phrase = ' ' + query + ' ';
     std::vector<std::string> tokens;
     for (std::size_t start = 0; start < query.size();) {
@@ -120,15 +202,30 @@ std::expected<SearchPage, SearchError> searchCache(const SearchRequest& request,
             return std::unexpected(SearchError::InvalidCatalog);
         }
         paper.doi = normalizedDoi(paper.doi);
+        paper.arxivId = arxivKey(paper.arxivId);
+        paper.isbn = isbnKey(paper.isbn);
         const auto title = words(fold(paper.title));
         const auto padded = ' ' + title + ' ';
         std::string kind;
         double score = 1.0;
         if (!doi.empty()) {
-            if (paper.doi != doi) {
+            if (paper.doi == doi) {
+                kind = "exact_doi";
+            } else if (!arxiv.empty() && paper.arxivId == arxiv) {
+                kind = "exact_arxiv";
+            } else {
                 continue;
             }
-            kind = "exact_doi";
+        } else if (!arxiv.empty()) {
+            if (paper.arxivId != arxiv) {
+                continue;
+            }
+            kind = "exact_arxiv";
+        } else if (!isbn.empty()) {
+            if (paper.isbn != isbn) {
+                continue;
+            }
+            kind = "exact_isbn";
         } else if (title == query) {
             kind = "exact_title";
         } else if (padded.contains(phrase)) {
@@ -165,8 +262,15 @@ std::expected<SearchPage, SearchError> searchCache(const SearchRequest& request,
     std::unordered_set<std::string> seen;
     seen.reserve(candidates.size());
     for (auto& candidate : candidates) {
-        const auto& key = candidate.hit.paper.doi;
-        if (!key.empty() && !seen.insert(key).second) {
+        const auto& paper = candidate.hit.paper;
+        bool duplicate = false;
+        if (!paper.doi.empty() && !seen.insert("doi:" + paper.doi).second)
+            duplicate = true;
+        if (!paper.arxivId.empty() && !seen.insert("arxiv:" + paper.arxivId).second)
+            duplicate = true;
+        if (!paper.isbn.empty() && !seen.insert("isbn:" + paper.isbn).second)
+            duplicate = true;
+        if (duplicate) {
             continue;
         }
         if (page.total >= request.offset && page.hits.size() < request.limit) {

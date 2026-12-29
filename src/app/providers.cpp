@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
+#include <ctime>
 #include <stdexcept>
 #include "transfer.hpp"
 #include <paperbridge/app/policy.hpp>
@@ -182,6 +183,31 @@ Outcome<std::string> providerKey(Provider source, const std::string& base) {
     return std::move(*key);
 }
 
+std::string responseHeader(CURL* handle, const char* name) {
+    curl_header* value = nullptr;
+    if (curl_easy_header(handle, name, 0, CURLH_HEADER, -1, &value) != CURLHE_OK || !value ||
+        !value->value)
+        return {};
+    return value->value;
+}
+
+std::chrono::seconds parseRetryAfter(CURL* handle) {
+    using namespace std::chrono_literals;
+    const auto raw = responseHeader(handle, "Retry-After");
+    if (raw.empty())
+        return 30s;
+    unsigned long long seconds{};
+    auto [end, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), seconds);
+    if (ec == std::errc::result_out_of_range && end == raw.data() + raw.size())
+        return 300s;
+    if (ec == std::errc{} && end == raw.data() + raw.size())
+        return std::chrono::seconds(std::clamp<unsigned long long>(seconds, 5, 300));
+    const auto until = curl_getdate(raw.c_str(), nullptr);
+    if (until != -1)
+        return std::chrono::seconds(std::clamp<std::time_t>(until - std::time(nullptr), 5, 300));
+    return 30s;
+}
+
 Outcome<std::string> fetch(Provider source, const std::string& path, ProviderBudget budget,
                            const std::string& post, std::string& credential, bool pdf = false) {
     auto base = origin(source);
@@ -213,17 +239,23 @@ Outcome<std::string> fetch(Provider source, const std::string& path, ProviderBud
     auto ms = std::chrono::ceil<std::chrono::milliseconds>(budget.deadline - Clock::now()).count();
     if (ms <= 0)
         return std::unexpected(kTimeout);
+    const auto url =
+        pdf && !base->starts_with("http://127.0.0.1:") ? "https://arxiv.org" + path : *base + *full;
+    if (RoutedRequest::originOpen(url))
+        return std::unexpected(
+            Failure{"provider_circuit_open",
+                    "Provider temporarily backed off after repeated failures or rate limits."});
+    const long connectMs = static_cast<long>(std::min<long long>(ms, 2000LL));
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> client(curl_easy_init(), curl_easy_cleanup);
     auto* handle = client.get();
     Response response{{}, (pdf ? 64uz : 4uz) * 1024 * 1024, handle};
-    const auto url =
-        pdf && !base->starts_with("http://127.0.0.1:") ? "https://arxiv.org" + path : *base + *full;
     if (!handle || curl_easy_setopt(handle, CURLOPT_URL, url.c_str()) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers.get()) != CURLE_OK ||
         (!post.empty() && curl_easy_setopt(handle, CURLOPT_POSTFIELDS, post.c_str()) != CURLE_OK) ||
         curl_easy_setopt(handle, CURLOPT_PROXY, "") != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 0L) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_USERAGENT, "paperbridge-cpp/0.1") != CURLE_OK ||
+        curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT_MS, connectMs) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, static_cast<long>(ms)) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, receive) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_WRITEDATA, &response) != CURLE_OK)
@@ -231,31 +263,65 @@ Outcome<std::string> fetch(Provider source, const std::string& path, ProviderBud
     auto status = RoutedRequest(entry.name).send(handle, budget.stop, budget.deadline, {}, url);
     if (budget.stop.stop_requested())
         return std::unexpected(kCancelled);
-    if (status == CURLE_OPERATION_TIMEDOUT || Clock::now() >= budget.deadline)
+    if (status == CURLE_OPERATION_TIMEDOUT || Clock::now() >= budget.deadline) {
+        if (status == CURLE_OPERATION_TIMEDOUT)
+            RoutedRequest::recordFailure(url, std::chrono::seconds(60), false);
         return std::unexpected(kTimeout);
+    }
     if (pdf && response.overflow)
         return std::unexpected(Failure{"pdf_too_large", "arXiv PDF exceeds 64 MiB."});
     long code = 0;
-    if (status != CURLE_OK || curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &code) != CURLE_OK)
+    if (status != CURLE_OK || curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &code) != CURLE_OK) {
+        RoutedRequest::recordFailure(url, std::chrono::seconds(60), false);
         return std::unexpected(unavailable);
-    if (code == 401 || code == 403)
+    }
+    char* mime = nullptr;
+    const std::string_view contentType =
+        (curl_easy_getinfo(handle, CURLINFO_CONTENT_TYPE, &mime) == CURLE_OK && mime)
+            ? std::string_view(mime)
+            : std::string_view{};
+    const bool cfMitigated = !responseHeader(handle, "cf-mitigated").empty();
+    if (code == 429) {
+        RoutedRequest::recordFailure(url, parseRetryAfter(handle), true);
+        return std::unexpected(
+            Failure{"rate_limited", "Provider rate limit reached. Retry later."});
+    }
+    if (code == 503) {
+        RoutedRequest::recordFailure(url, parseRetryAfter(handle), true);
+        if (auto challenge = detectInterstitial(code, contentType, response.body, cfMitigated))
+            return std::unexpected(*challenge);
+        return std::unexpected(unavailable);
+    }
+    if (code == 403) {
+        if (auto challenge = detectInterstitial(code, contentType, response.body, cfMitigated)) {
+            RoutedRequest::recordFailure(url, parseRetryAfter(handle), true);
+            return std::unexpected(*challenge);
+        }
+        return std::unexpected(
+            Failure{"authorization_failed", "Check the selected provider's access permissions."});
+    }
+    if (code == 401)
         return std::unexpected(
             Failure{"authorization_failed", "Check the selected provider's access permissions."});
     if (code == 404)
         return std::unexpected(Failure{"not_found", "No matching provider record."});
-    if (code == 429)
-        return std::unexpected(
-            Failure{"rate_limited", "Provider rate limit reached. Retry later."});
     if (code == 400)
         return std::unexpected(
             Failure{"request_rejected", "The provider did not accept the request."});
+    if (code >= 500 && code < 600) {
+        RoutedRequest::recordFailure(url, std::chrono::seconds(60), false);
+        return std::unexpected(unavailable);
+    }
     if (code != 200)
         return std::unexpected(unavailable);
+    if (auto interstitial = detectInterstitial(code, contentType, response.body, cfMitigated)) {
+        RoutedRequest::recordFailure(url, std::chrono::seconds(60), true);
+        return std::unexpected(*interstitial);
+    }
+    RoutedRequest::recordSuccess(url);
     if (pdf) {
-        char* mime = nullptr;
-        if (curl_easy_getinfo(handle, CURLINFO_CONTENT_TYPE, &mime) != CURLE_OK || !mime ||
-            std::string_view(mime).substr(0, std::string_view(mime).find(';')) !=
-                "application/pdf" ||
+        if (contentType.empty() ||
+            contentType.substr(0, contentType.find(';')) != "application/pdf" ||
             !response.body.starts_with("%PDF-"))
             return std::unexpected(Failure{"invalid_response", "Expected an arXiv PDF."});
     }

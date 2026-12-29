@@ -47,6 +47,8 @@ enum class Provider {
 struct OpenCopy {
     std::string url, license;
 };
+// Asks Unpaywall, then OpenAlex. Returns all unique open-access PDF candidates in priority order.
+[[nodiscard]] std::vector<OpenCopy> openAccessCopies(const std::string& doi, ProviderBudget budget);
 // Asks Unpaywall, then OpenAlex. The URL is empty if neither knows an open PDF.
 [[nodiscard]] OpenCopy openAccessCopy(const std::string& doi, ProviderBudget budget);
 [[nodiscard]] Outcome<std::string> arxivPdf(const std::string& id, ProviderBudget budget);
