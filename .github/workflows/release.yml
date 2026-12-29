@@ -88,6 +88,7 @@ jobs:
 
       - name: Commit updated Homebrew formula
         env:
+          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
@@ -95,11 +96,13 @@ jobs:
             echo "Formula/paperbridge.rb already up to date"
             exit 0
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Formula/paperbridge.rb
-          git commit -m "chore(homebrew): update SHA-256 checksums for ${TAG}"
-          git push origin HEAD:main
+          SHA="$(gh api "repos/${GITHUB_REPOSITORY}/contents/Formula/paperbridge.rb?ref=main" --jq .sha)"
+          CONTENT="$(base64 -w0 Formula/paperbridge.rb)"
+          gh api -X PUT "repos/${GITHUB_REPOSITORY}/contents/Formula/paperbridge.rb" \
+            -f message="chore(homebrew): update SHA-256 checksums for ${TAG}" \
+            -f branch="main" \
+            -f sha="$SHA" \
+            -f content="$CONTENT" >/dev/null
 
   npm-publish:
     needs: [build]

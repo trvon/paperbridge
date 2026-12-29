@@ -7,16 +7,16 @@ class Paperbridge < Formula
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/trvon/paperbridge/releases/download/v#{version}/paperbridge-v#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "2e907c5f983df2d084a581c1492c93ead3a155642330e5cf5e9ff92aff51aac2"
+      sha256 "d01d9e37910d70960e2e0968beeb2bf57bb57b1fc8be9048a12ccf8cf431c79f"
     else
       url "https://github.com/trvon/paperbridge/releases/download/v#{version}/paperbridge-v#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "1127b4127f9d82f3e125a8f0dda25c855f19ec63faa54f0a5a326d90f3cc38cd"
+      sha256 "6475d1df62d11c4488450cc179eefe7b3143ace998a8685024440b6ac8eb6a01"
     end
   end
 
   on_linux do
     url "https://github.com/trvon/paperbridge/releases/download/v#{version}/paperbridge-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
-    sha256 "d138c5c889b5f24cb8d24e5652e88678578e3b902d55ad22c4d390d9d190215a"
+    sha256 "0587a10d69378ca1c3a71147b019c6b0c6d9d32eb3dd8f249a952150103bb00b"
   end
 
   def install
