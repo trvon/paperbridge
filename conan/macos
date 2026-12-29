@@ -1,0 +1,15 @@
+# Apple's own compiler. The program runs on macOS 14 and later, whatever the build machine has.
+# PAPERBRIDGE_ARCH is arm64 (default) or x86_64.
+{% set found = detect_api.detect_clang_compiler("/usr/bin/clang") %}
+[settings]
+os=Macos
+os.version=14.0
+arch={{ {"arm64": "armv8", "x86_64": "x86_64"}[os.getenv("PAPERBRIDGE_ARCH", "arm64")] }}
+compiler=apple-clang
+compiler.version={{ found[1].major }}
+compiler.libcxx=libc++
+compiler.cppstd=23
+build_type=Release
+
+[conf]
+tools.build:compiler_executables={"c": "/usr/bin/clang", "cpp": "/usr/bin/clang++"}

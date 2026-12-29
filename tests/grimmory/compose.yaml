@@ -1,0 +1,43 @@
+---
+name: paperbridge-grimmory-test
+services:
+  db:
+    image: "mariadb:11.4@sha256:\
+      a106fece95d9c406df814614fb6c7922df0687a04b38810c794223e12758eca0"
+    environment:
+      MARIADB_DATABASE: grimmory
+      MARIADB_USER: grimmory
+      MARIADB_PASSWORD: ${FIXTURE_DB_PASSWORD:?use scripts/dev/grimmory.sh}
+      MARIADB_ROOT_PASSWORD: ${FIXTURE_ROOT_PASSWORD:?run grimmory.sh}
+    volumes:
+      - database:/var/lib/mysql
+    healthcheck:
+      test: [CMD, healthcheck.sh, --connect, --innodb_initialized]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+  app:
+    image: "grimmory/grimmory@sha256:\
+      aab055e8fe7ab34d5821b7ab3ad7b2b118f9aa8dfdd7e74764f9ea3aa35cc241"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      USER_ID: '1000'
+      GROUP_ID: '1000'
+      TZ: Etc/UTC
+      DATABASE_URL: jdbc:mariadb://db:3306/grimmory
+      DATABASE_USERNAME: grimmory
+      DATABASE_PASSWORD: ${FIXTURE_DB_PASSWORD:?use scripts/dev/grimmory.sh}
+      SERVER_PORT: '6060'
+    ports:
+      - '127.0.0.1:16060:6060'
+    volumes:
+      - appdata:/app/data
+      - books:/books
+      - bookdrop:/bookdrop
+volumes:
+  database:
+  appdata:
+  books:
+  bookdrop:

@@ -1,0 +1,22 @@
+# llvm-mingw: Clang, libc++ and the Universal C Runtime. Builds on macOS, Linux and Windows.
+# LLVM_MINGW is its directory.
+{% set bin = os.getenv("LLVM_MINGW") + "/bin/x86_64-w64-mingw32-" %}
+[settings]
+os=Windows
+arch=x86_64
+compiler=clang
+compiler.version=20
+compiler.libcxx=libc++
+compiler.cppstd=23
+build_type=Release
+
+[conf]
+tools.build:compiler_executables={"c": "{{ bin }}clang", "cpp": "{{ bin }}clang++", "rc": "{{ bin }}windres"}
+
+[buildenv]
+CC={{ bin }}clang
+CXX={{ bin }}clang++
+AR={{ bin }}ar
+RANLIB={{ bin }}ranlib
+RC={{ bin }}windres
+STRIP={{ bin }}strip

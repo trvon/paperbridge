@@ -1,0 +1,15 @@
+title = "paperbridge gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow synthetic test credentials and RFC 6455 WebSocket handshake nonce"
+paths = [
+  '''^tests/cpp/.*\.py$''',
+  '''^tests/fixtures/''',
+]
+regexTarget = "line"
+regexes = [
+  '''Sec-WebSocket-Key:''',
+]

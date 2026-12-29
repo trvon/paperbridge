@@ -1,29 +1,15 @@
-# Shell Completions
-
-Generate a completion script for your shell and install it:
+# Shell completions
 
 ```bash
-# bash (Linux)
-paperbridge completions bash | sudo tee /etc/bash_completion.d/paperbridge
+# zsh: put the file in a directory of $fpath, before compinit
+mkdir -p ~/.zfunc && paperbridge completions zsh > ~/.zfunc/_paperbridge
 
-# bash (macOS, Homebrew)
-paperbridge completions bash > "$(brew --prefix)/etc/bash_completion.d/paperbridge"
-
-# zsh — install to fpath, then enable compinit in ~/.zshrc
-mkdir -p ~/.zfunc
-paperbridge completions zsh > ~/.zfunc/_paperbridge
-# add to ~/.zshrc (once):
-#   fpath=(~/.zfunc $fpath)
-#   autoload -U compinit && compinit
-
-# zsh — or source directly per-shell (no install):
-#   source <(paperbridge completions zsh)
+# bash
+paperbridge completions bash > ~/.local/share/bash-completion/completions/paperbridge
 
 # fish
 paperbridge completions fish > ~/.config/fish/completions/paperbridge.fish
-
-# PowerShell — add to $PROFILE
-paperbridge completions powershell | Out-String | Invoke-Expression
 ```
 
-Supported shells: `bash`, `zsh`, `fish`, `powershell`, `elvish`.
+For one session: `source <(paperbridge completions zsh)`, or `bash`;
+`paperbridge completions fish | source`.

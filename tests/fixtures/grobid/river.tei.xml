@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<TEI xml:space="preserve" xmlns="http://www.tei-c.org/ns/1.0"><teiHeader xml:lang="en"><fileDesc>
+<titleStmt><title level="a" type="main">River &amp; Sea Study</title></titleStmt>
+<publicationStmt><publisher>Pub</publisher><date type="published" when="2021-03-04">4 March 2021</date></publicationStmt>
+<sourceDesc><biblStruct><analytic>
+<author><persName><forename type="first">Ada</forename><forename type="middle">M</forename><surname>Moss</surname></persName><affiliation><orgName>Uni</orgName></affiliation></author>
+<author><persName><surname>Solo</surname></persName></author>
+<title level="a" type="main">River &amp; Sea Study</title></analytic><monogr><title level="j">J. Rivers</title><imprint><date type="published" when="2021-03-04"/></imprint></monogr><idno type="DOI">10.1234/tei</idno></biblStruct></sourceDesc></fileDesc>
+<profileDesc><abstract><div><p><s>Abstract first.</s><s>Second <ref type="bibr">[1]</ref> end.</s></p></div></abstract></profileDesc></teiHeader>
+<text xml:lang="en"><body>
+<div><head n="1">Introduction</head><p>Intro para one <ref type="bibr" target="#b0">[1]</ref>.</p><p>Intro para two.</p></div>
+<div><head n="1.1">Motivation</head><p>Why   spaces
+ newline.</p></div>
+<div><head n="2.">Threat Model</head><p>TM.</p><formula xml:id="f0">a = b<label>(1)</label></formula></div>
+<div><head>Unnumbered Evaluation</head><p>Ev.</p></div>
+<div><p>No heading here.</p></div>
+<div><head n="3">Empty</head></div>
+<figure xml:id="fig_0"><head>Figure 1 :</head><label>1</label><figDesc>A map of rivers.</figDesc><graphic coords="1"/></figure>
+<figure><head>Bare head</head></figure>
+<figure type="table" xml:id="tab_0"><head>Table 1</head><label>1</label><figDesc>Sizes.</figDesc><table><row><cell>a</cell></row></table></figure>
+<note place="foot" n="1">A note.</note>
+</body><back>
+<div type="acknowledgement"><div><head>Acknowledgements</head><p>Thanks.</p></div></div>
+<div type="references"><listBibl>
+<biblStruct xml:id="b0"><analytic><title level="a" type="main">Cited One</title><author><persName><forename type="first">Bo</forename><surname>Lee</surname></persName></author><author><persName><forename type="first">C</forename><surname>Day</surname></persName></author><idno type="DOI">10.5555/one</idno></analytic><monogr><title level="m">Proc X</title><imprint><date type="published" when="2019-05">2019</date></imprint></monogr><note type="raw_reference">B. Lee, C. Day. Cited One. 2019.</note></biblStruct>
+<biblStruct xml:id="b1"><monogr><title level="m">A Book</title><author><persName><forename type="first">D</forename><surname>Fox</surname></persName></author><imprint><date type="published" when="1999"/></imprint></monogr></biblStruct>
+<biblStruct xml:id="b2"><monogr><title/><imprint/></monogr><note type="raw_reference">Raw only ref.</note></biblStruct>
+<biblStruct xml:id="b3"><analytic><title level="a" type="main">No Raw</title><idno type="arXiv">2101.00001</idno></analytic><monogr><imprint><date>2020b</date></imprint></monogr></biblStruct>
+</listBibl></div></back></text></TEI>

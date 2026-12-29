@@ -1,114 +1,29 @@
 name: Release
 
 on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
-    branches: [main]
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v3.0.0)"
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.event.workflow_run.head_branch }}
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
-env:
-  RUST_VERSION: "1.98.0"
-
 jobs:
-  release-please:
-    if: >-
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_branch == 'main'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-      pull-requests: write
-    outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
-    steps:
-      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
-        id: release
-
   build:
-    needs: release-please
-    if: needs.release-please.outputs.release_created == 'true'
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            os: macos-14
-            npm_pkg: darwin-arm64
-          - target: x86_64-apple-darwin
-            os: macos-14
-            npm_pkg: darwin-x64
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
-            npm_pkg: linux-x64
-          - target: x86_64-pc-windows-msvc
-            os: windows-2022
-            npm_pkg: win32-x64
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: release-${{ matrix.target }}
-
-      - name: Build
-        run: cargo build --locked --release --target ${{ matrix.target }}
-
-      - name: Archive (unix)
-        if: runner.os != 'Windows'
-        run: |
-          ARCHIVE="paperbridge-${{ needs.release-please.outputs.tag_name }}-${{ matrix.target }}.tar.gz"
-          tar czf "$ARCHIVE" -C target/${{ matrix.target }}/release paperbridge
-          echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
-
-      - name: Archive (windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $archive = "paperbridge-${{ needs.release-please.outputs.tag_name }}-${{ matrix.target }}.zip"
-          Compress-Archive -Path "target/${{ matrix.target }}/release/paperbridge.exe" -DestinationPath $archive
-          echo "ARCHIVE=$archive" | Out-File -FilePath $env:GITHUB_ENV -Append
-
-      - name: Stage npm binary (unix)
-        if: runner.os != 'Windows'
-        run: cp target/${{ matrix.target }}/release/paperbridge npm/${{ matrix.npm_pkg }}/
-
-      - name: Stage npm binary (windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: Copy-Item "target/${{ matrix.target }}/release/paperbridge.exe" "npm/${{ matrix.npm_pkg }}/"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: archive-${{ matrix.target }}
-          path: ${{ env.ARCHIVE }}
-          if-no-files-found: error
-          retention-days: 7
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: npm-${{ matrix.npm_pkg }}
-          path: npm/${{ matrix.npm_pkg }}/
-          if-no-files-found: error
-          retention-days: 7
+    uses: ./.github/workflows/build.yml
 
   upload:
-    needs: [release-please, build]
+    needs: [build]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -119,17 +34,75 @@ jobs:
           merge-multiple: true
           pattern: archive-*
 
+      - name: Check that the archives have the released version
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          archives=("paperbridge-v${TAG##*v}"-*)
+          test "${#archives[@]}" -eq 4
+
       - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
-          tag_name: ${{ needs.release-please.outputs.tag_name }}
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           files: |
             *.tar.gz
             *.zip
           overwrite_files: true
           fail_on_unmatched_files: true
 
+  homebrew:
+    needs: [upload]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          merge-multiple: true
+          pattern: archive-*
+          path: dist
+
+      - name: Update Formula/paperbridge.rb SHA-256 checksums
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="v${TAG##*v}"
+          FORMULA="Formula/paperbridge.rb"
+          for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu; do
+            ARCHIVE="dist/paperbridge-${VERSION}-${target}.tar.gz"
+            test -f "$ARCHIVE"
+            SHA=$(sha256sum "$ARCHIVE" | awk '{print $1}')
+            perl -i -0pe "s~(paperbridge-v.*?-${target}\.tar\.gz\"\n\s+sha256 \")([a-fA-F0-9]{64}|PLACEHOLDER)(\")~\${1}${SHA}\${3}~g" "$FORMULA"
+            grep -Fq "sha256 \"${SHA}\"" "$FORMULA"
+          done
+          if grep -Fq 'sha256 "PLACEHOLDER"' "$FORMULA"; then
+            echo "Formula still contains SHA placeholders" >&2
+            exit 1
+          fi
+
+      - name: Commit updated Homebrew formula
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet Formula/paperbridge.rb; then
+            echo "Formula/paperbridge.rb already up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/paperbridge.rb
+          git commit -m "chore(homebrew): update SHA-256 checksums for ${TAG}"
+          git push origin HEAD:main
+
   npm-publish:
-    needs: [release-please, build]
+    needs: [build]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -142,7 +115,7 @@ jobs:
 
       - name: Set version
         run: |
-          TAG="${{ needs.release-please.outputs.tag_name }}"
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
           # Accept both "v1.2.3" and "<component>-v1.2.3" tags.
           VERSION="${TAG##*v}"
           if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+].*)?$ ]]; then

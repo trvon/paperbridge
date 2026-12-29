@@ -1,0 +1,6639 @@
+{
+ "backend_info": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": true
+  },
+  "description": "Show active backend mode and current capability flags",
+  "inputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "type": "object"
+  },
+  "outputSchema": {
+   "$defs": {
+    "ComponentLatency": {
+     "description": "Aggregate latency for one calling component (e.g. `crossref`).",
+     "properties": {
+      "attempts": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": "integer"
+      },
+      "component": {
+       "type": "string"
+      },
+      "max_queue_ms": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": "integer"
+      },
+      "max_ttfb_ms": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": "integer"
+      },
+      "total_queue_ms": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": "integer"
+      },
+      "total_ttfb_ms": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": "integer"
+      },
+      "transport_failures": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": "integer"
+      }
+     },
+     "required": [
+      "component",
+      "attempts",
+      "transport_failures",
+      "total_queue_ms",
+      "max_queue_ms",
+      "total_ttfb_ms",
+      "max_ttfb_ms"
+     ],
+     "type": "object"
+    },
+    "RequestRouterEvent": {
+     "properties": {
+      "attempt": {
+       "description": "1-based count of requests actually sent for this call.",
+       "format": "uint8",
+       "maximum": 255,
+       "minimum": 0,
+       "type": "integer"
+      },
+      "component": {
+       "type": "string"
+      },
+      "cooldown_ms": {
+       "description": "Time spent waiting for a rate-limit cooldown before this attempt.",
+       "format": "uint64",
+       "minimum": 0,
+       "type": "integer"
+      },
+      "origin": {
+       "type": "string"
+      },
+      "queue_ms": {
+       "description": "Time spent waiting for origin/global concurrency permits.",
+       "format": "uint64",
+       "minimum": 0,
+       "type": "integer"
+      },
+      "request_id": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": "integer"
+      },
+      "status": {
+       "description": "HTTP status, or 0 when the request failed before a response.",
+       "format": "uint16",
+       "maximum": 65535,
+       "minimum": 0,
+       "type": "integer"
+      },
+      "ttfb_ms": {
+       "description": "Time from send until response headers (or transport failure).",
+       "format": "uint64",
+       "minimum": 0,
+       "type": "integer"
+      }
+     },
+     "required": [
+      "request_id",
+      "component",
+      "origin",
+      "attempt",
+      "status",
+      "cooldown_ms",
+      "queue_ms",
+      "ttfb_ms"
+     ],
+     "type": "object"
+    },
+    "RequestRouterSnapshot": {
+     "properties": {
+      "attempts": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": "integer"
+      },
+      "components": {
+       "default": [],
+       "description": "Per-component totals since process start, sorted by component.",
+       "items": {
+        "$ref": "#/$defs/ComponentLatency"
+       },
+       "type": "array"
+      },
+      "in_flight": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": "integer"
+      },
+      "last_event": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/RequestRouterEvent"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "rate_limited": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": "integer"
+      },
+      "requests": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": "integer"
+      },
+      "retries": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": "integer"
+      },
+      "transport_failures": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": "integer"
+      }
+     },
+     "required": [
+      "requests",
+      "attempts",
+      "retries",
+      "rate_limited",
+      "transport_failures",
+      "in_flight"
+     ],
+     "type": "object"
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "file_upload": {
+     "type": "boolean"
+    },
+    "group_libraries": {
+     "type": "boolean"
+    },
+    "mode": {
+     "type": "string"
+    },
+    "read_library": {
+     "type": "boolean"
+    },
+    "request_router": {
+     "$ref": "#/$defs/RequestRouterSnapshot"
+    },
+    "write_basic": {
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "mode",
+    "read_library",
+    "write_basic",
+    "file_upload",
+    "group_libraries",
+    "request_router"
+   ],
+   "title": "BackendInfo",
+   "type": "object"
+  }
+ },
+ "create_collection": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": false,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Create a Zotero collection when backend write support is available",
+  "inputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "name": {
+     "description": "Collection name",
+     "type": "string"
+    },
+    "parent_collection": {
+     "description": "Optional parent collection key",
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "name"
+   ],
+   "type": "object"
+  },
+  "outputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "item_count": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "key": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    },
+    "parent_collection": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "version": {
+     "format": "uint64",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "key",
+    "name"
+   ],
+   "title": "CollectionSummary",
+   "type": "object"
+  }
+ },
+ "create_item": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": false,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Create a Zotero item when backend write support is available",
+  "inputSchema": {
+   "$defs": {
+    "CreatorInput": {
+     "properties": {
+      "creator_type": {
+       "type": "string"
+      },
+      "first_name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "last_name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "creator_type"
+     ],
+     "type": "object"
+    },
+    "ItemWriteRequest": {
+     "properties": {
+      "abstract_note": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "collections": {
+       "default": [],
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "creators": {
+       "default": [],
+       "items": {
+        "$ref": "#/$defs/CreatorInput"
+       },
+       "type": "array"
+      },
+      "date": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "doi": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "extra": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "isbn": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "item_type": {
+       "type": "string"
+      },
+      "parent_item": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "tags": {
+       "default": [],
+       "items": {
+        "$ref": "#/$defs/TagInput"
+       },
+       "type": "array"
+      },
+      "title": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "url": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "item_type"
+     ],
+     "type": "object"
+    },
+    "TagInput": {
+     "properties": {
+      "tag": {
+       "type": "string"
+      },
+      "type": {
+       "format": "uint8",
+       "maximum": 255,
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "tag"
+     ],
+     "type": "object"
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "item": {
+     "$ref": "#/$defs/ItemWriteRequest",
+     "description": "Item payload to create"
+    }
+   },
+   "required": [
+    "item"
+   ],
+   "type": "object"
+  },
+  "outputSchema": {
+   "$defs": {
+    "AttachmentSummary": {
+     "properties": {
+      "content_type": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "key": {
+       "type": "string"
+      },
+      "path": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "title": {
+       "type": "string"
+      },
+      "version": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "key",
+      "title"
+     ],
+     "type": "object"
+    },
+    "CreatorInput": {
+     "properties": {
+      "creator_type": {
+       "type": "string"
+      },
+      "first_name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "last_name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "creator_type"
+     ],
+     "type": "object"
+    },
+    "TagInput": {
+     "properties": {
+      "tag": {
+       "type": "string"
+      },
+      "type": {
+       "format": "uint8",
+       "maximum": 255,
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "tag"
+     ],
+     "type": "object"
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "abstract_note": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "attachments": {
+     "items": {
+      "$ref": "#/$defs/AttachmentSummary"
+     },
+     "type": "array"
+    },
+    "collections": {
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "creator_details": {
+     "items": {
+      "$ref": "#/$defs/CreatorInput"
+     },
+     "type": "array"
+    },
+    "creators": {
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "date": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "doi": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "extra": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "isbn": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "item_type": {
+     "type": "string"
+    },
+    "key": {
+     "type": "string"
+    },
+    "parent_item": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "tags": {
+     "items": {
+      "$ref": "#/$defs/TagInput"
+     },
+     "type": "array"
+    },
+    "title": {
+     "type": "string"
+    },
+    "url": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "venue": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "version": {
+     "format": "uint64",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "year": {
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "key",
+    "item_type",
+    "title",
+    "creators",
+    "tags",
+    "collections",
+    "attachments"
+   ],
+   "title": "ItemDetail",
+   "type": "object"
+  }
+ },
+ "delete_collection": {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": true,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Delete a Zotero collection when backend write support is available",
+  "inputSchema": {
+   "$defs": {
+    "DeleteCollectionRequest": {
+     "properties": {
+      "key": {
+       "type": "string"
+      },
+      "version": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "key"
+     ],
+     "type": "object"
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "collection": {
+     "$ref": "#/$defs/DeleteCollectionRequest",
+     "description": "Collection deletion payload"
+    }
+   },
+   "required": [
+    "collection"
+   ],
+   "type": "object"
+  },
+  "outputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "deleted": {
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "deleted"
+   ],
+   "title": "DeleteOutput",
+   "type": "object"
+  }
+ },
+ "delete_item": {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": true,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Delete a Zotero item when backend write support is available",
+  "inputSchema": {
+   "$defs": {
+    "DeleteItemRequest": {
+     "properties": {
+      "key": {
+       "type": "string"
+      },
+      "version": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "key"
+     ],
+     "type": "object"
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "item": {
+     "$ref": "#/$defs/DeleteItemRequest",
+     "description": "Item deletion payload"
+    }
+   },
+   "required": [
+    "item"
+   ],
+   "type": "object"
+  },
+  "outputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "deleted": {
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "deleted"
+   ],
+   "title": "DeleteOutput",
+   "type": "object"
+  }
+ },
+ "fetch_paper": {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": true,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Fetch one paper's PDF through the Chrome the user launched with --remote-debugging-port and signed in to their institution, verify it, and ingest it into the local corpus under its DOI. Returns status ok, auth_required (a tab is left open for the user to sign in; never enter credentials), no_pdf, gateway_menu (the proxy did not recognise the URL; not a sign-in problem), not_entitled (the publisher shows a preview only; not a sign-in problem), or failed, each with a reason. Stores no credentials or cookies. One paper per call; do not call in parallel.",
+  "inputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "cdp_url": {
+     "description": "Chrome DevTools endpoint of the browser the user launched; loopback only (default http://127.0.0.1:9222)",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "doi": {
+     "description": "DOI of the paper to fetch",
+     "type": "string"
+    },
+    "force": {
+     "description": "Fetch again even when the corpus already has full text for the DOI (default false)",
+     "type": [
+      "boolean",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "doi"
+   ],
+   "type": "object"
+  },
+  "outputSchema": {
+   "$defs": {
+    "ExtractionReport": {
+     "properties": {
+      "builtin_chars": {
+       "description": "Non-whitespace characters from the built-in extractor.",
+       "format": "uint",
+       "minimum": 0,
+       "type": "integer"
+      },
+      "extractor": {
+       "$ref": "#/$defs/Extractor"
+      },
+      "pages": {
+       "format": "uint",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      },
+      "pdftotext_chars": {
+       "description": "Non-whitespace characters from `pdftotext`; absent when not installed.",
+       "format": "uint",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      },
+      "reason": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "extractor",
+      "reason",
+      "builtin_chars"
+     ],
+     "type": "object"
+    },
+    "Extractor": {
+     "oneOf": [
+      {
+       "const": "builtin",
+       "description": "Paperseed's in-process extractor (`pdf-extract`).",
+       "type": "string"
+      },
+      {
+       "const": "pdftotext",
+       "description": "Poppler's `pdftotext` command.",
+       "type": "string"
+      },
+      {
+       "const": "none",
+       "description": "Neither extractor produced text; the PDF is stored without full text.",
+       "type": "string"
+      }
+     ]
+    },
+    "FetchRoute": {
+     "description": "How the browser reached the publisher page.",
+     "oneOf": [
+      {
+       "const": "direct",
+       "description": "The resolved access route led straight to the publisher (or the PDF).",
+       "type": "string"
+      },
+      {
+       "const": "resolver_menu",
+       "description": "The route was the link resolver's menu page; one of its full-text\nlinks was followed.",
+       "type": "string"
+      },
+      {
+       "const": "gateway_publisher",
+       "description": "The sign-in gateway wrapping the publisher's landing page.",
+       "type": "string"
+      },
+      {
+       "const": "gateway_doi",
+       "description": "The sign-in gateway wrapping `https://doi.org/<doi>`.",
+       "type": "string"
+      },
+      {
+       "const": "publisher",
+       "description": "The publisher's landing page without the gateway (open access).",
+       "type": "string"
+      },
+      {
+       "const": "doi",
+       "description": "`https://doi.org/<doi>` without the gateway (open access).",
+       "type": "string"
+      }
+     ]
+    },
+    "FetchStatus": {
+     "oneOf": [
+      {
+       "enum": [
+        "ok",
+        "auth_required",
+        "no_pdf",
+        "failed"
+       ],
+       "type": "string"
+      },
+      {
+       "const": "gateway_menu",
+       "description": "The proxy showed its database menu: it did not recognise the target\nURL. Not a sign-in problem.",
+       "type": "string"
+      },
+      {
+       "const": "not_entitled",
+       "description": "The publisher page shows a preview only: the session reached it but\nis not entitled to the full text. Not a sign-in problem.",
+       "type": "string"
+      }
+     ]
+    },
+    "Provider": {
+     "enum": [
+      "acm",
+      "springer",
+      "ieee",
+      "science_direct",
+      "wiley",
+      "generic"
+     ],
+     "type": "string"
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "description": "One paper's result; also one JSON line of a batch.",
+   "properties": {
+    "bytes": {
+     "format": "uint64",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "cached": {
+     "description": "True when the corpus already held the paper and no browser tab opened.",
+     "type": "boolean"
+    },
+    "doi": {
+     "type": "string"
+    },
+    "extraction": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/ExtractionReport"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "extractor": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Extractor"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "Which extractor's text was stored as the full text."
+    },
+    "ingested": {
+     "type": "boolean"
+    },
+    "landing_url": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "next": {
+     "description": "What the operator should do next, when there is something to do.",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "paper_id": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "pdf_url": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "provider": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Provider"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "reason": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "replaced": {
+     "description": "Corpus entries removed because they duplicated this DOI.",
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "route": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/FetchRoute"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "How the publisher page was reached: `direct`, `resolver_menu`,\n`gateway_publisher`, `gateway_doi`, `publisher`, or `doi`. Absent when\nno browser tab was opened."
+    },
+    "route_url": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "rule": {
+     "description": "The provider rule that produced the PDF URL.",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "saved_path": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "status": {
+     "$ref": "#/$defs/FetchStatus"
+    },
+    "title": {
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "doi",
+    "status",
+    "ingested",
+    "cached"
+   ],
+   "title": "FetchOutcome",
+   "type": "object"
+  }
+ },
+ "get_citations": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "References (direction=refs), citing works (cited_by) or related works (related) of a paper by hit_id/DOI/arXiv. Read-through cache: lists are stored locally and fetched from OpenAlex (Semantic Scholar fallback) within a per-call request budget; repeat the call or pass next_offset to continue a partial cited_by list. Returns an envelope {hit_id,direction,total_count,count_kind,offset,limit,has_more,next_offset,truncated,hits,coverage,diagnostics}; hits are compact plus why/edge_sources/truncated. include=[\"contexts\"] adds citation contexts.",
+  "inputSchema": {
+   "$defs": {
+    "CitationDirection": {
+     "oneOf": [
+      {
+       "const": "refs",
+       "description": "Works the paper cites.",
+       "type": "string"
+      },
+      {
+       "const": "cited_by",
+       "description": "Works citing the paper.",
+       "type": "string"
+      },
+      {
+       "const": "related",
+       "description": "Works OpenAlex considers related (not citations).",
+       "type": "string"
+      }
+     ]
+    },
+    "CitationIncludeParam": {
+     "enum": [
+      "contexts"
+     ],
+     "type": "string"
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "additionalProperties": false,
+   "properties": {
+    "direction": {
+     "$ref": "#/$defs/CitationDirection",
+     "description": "refs (works it cites), cited_by (works citing it), or related (OpenAlex related works, not citations)"
+    },
+    "hit_id": {
+     "description": "hit_id of the paper (doi:\u2026, arxiv:\u2026, pmid:\u2026, or url:https://openalex.org/W\u2026 / url:https://www.semanticscholar.org/paper/\u2026 as returned by get_citations), or a bare DOI / arXiv id",
+     "type": "string"
+    },
+    "include": {
+     "description": "Optional extras: [\"contexts\"] adds Semantic Scholar citation contexts and intents (refs/cited_by; needs its API key)",
+     "items": {
+      "$ref": "#/$defs/CitationIncludeParam"
+     },
+     "type": [
+      "array",
+      "null"
+     ]
+    },
+    "limit": {
+     "description": "Page size (default 10, max 25)",
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "offset": {
+     "description": "Zero-based offset; pass next_offset to continue (default 0)",
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "refresh": {
+     "description": "Refetch from the sources instead of using the cached list (default false)",
+     "type": [
+      "boolean",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "hit_id",
+    "direction"
+   ],
+   "type": "object"
+  },
+  "outputSchema": {
+   "$defs": {
+    "AccessInfo": {
+     "properties": {
+      "cached": {
+       "type": "boolean"
+      },
+      "content_state": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/ContentState"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "full_text": {
+       "type": "boolean"
+      },
+      "pdf": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "pdf",
+      "cached",
+      "full_text"
+     ],
+     "type": "object"
+    },
+    "BudgetUse": {
+     "description": "Requests spent against a budget for one source, reported in diagnostics.",
+     "properties": {
+      "exhausted": {
+       "description": "A request was refused because the budget was spent.",
+       "type": "boolean"
+      },
+      "limit": {
+       "format": "uint32",
+       "minimum": 0,
+       "type": "integer"
+      },
+      "source": {
+       "type": "string"
+      },
+      "used": {
+       "format": "uint32",
+       "minimum": 0,
+       "type": "integer"
+      }
+     },
+     "required": [
+      "source",
+      "limit",
+      "used",
+      "exhausted"
+     ],
+     "type": "object"
+    },
+    "CachedPaperSummary": {
+     "properties": {
+      "cached": {
+       "type": "boolean"
+      },
+      "has_full_text": {
+       "type": "boolean"
+      },
+      "paper_id": {
+       "type": "string"
+      },
+      "yams_indexed": {
+       "default": false,
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "paper_id",
+      "cached",
+      "has_full_text"
+     ],
+     "type": "object"
+    },
+    "CitationContext": {
+     "properties": {
+      "source": {
+       "type": "string"
+      },
+      "text": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "source",
+      "text"
+     ],
+     "type": "object"
+    },
+    "CitationDiagnostics": {
+     "properties": {
+      "budget": {
+       "description": "Upstream requests spent by this call, per source.",
+       "items": {
+        "$ref": "#/$defs/BudgetUse"
+       },
+       "type": "array"
+      },
+      "notes": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "sources_failed": {
+       "items": {
+        "$ref": "#/$defs/SourceDiagnostic"
+       },
+       "type": "array"
+      },
+      "sources_ok": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "sources_skipped": {
+       "items": {
+        "$ref": "#/$defs/SourceDiagnostic"
+       },
+       "type": "array"
+      }
+     },
+     "type": "object"
+    },
+    "CitationDirection": {
+     "oneOf": [
+      {
+       "const": "refs",
+       "description": "Works the paper cites.",
+       "type": "string"
+      },
+      {
+       "const": "cited_by",
+       "description": "Works citing the paper.",
+       "type": "string"
+      },
+      {
+       "const": "related",
+       "description": "Works OpenAlex considers related (not citations).",
+       "type": "string"
+      }
+     ]
+    },
+    "CitationHit": {
+     "description": "A compact hit plus why it is listed and which sources report the edge.",
+     "properties": {
+      "abstract": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "access": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/AccessInfo"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "arxiv_id": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "authors": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "cache": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/CachedPaperSummary"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "citation_count": {
+       "format": "uint32",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      },
+      "contexts": {
+       "description": "Citation contexts (only with `include=contexts`).",
+       "items": {
+        "$ref": "#/$defs/CitationContext"
+       },
+       "type": "array"
+      },
+      "doi": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "edge_sources": {
+       "items": {
+        "$ref": "#/$defs/EdgeSourceInfo"
+       },
+       "type": "array"
+      },
+      "hit_id": {
+       "description": "Stable agent-facing id (`arxiv:\u2026`, `doi:\u2026`, `pmid:\u2026`, `paperseed:\u2026`, \u2026).",
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "ids": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/PaperIds"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "isbn": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "match": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/MatchInfo"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "next": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "oa_pdf_url": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "pdf_url": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "pmid": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "relevance_score": {
+       "description": "Optional BM25F relevance score for cache hits. Advisory \u2014 used to\nbreak ties in downstream ranking when other signals are equal. `None`\nfor external hits (no comparable score available).",
+       "format": "float",
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "source": {
+       "$ref": "#/$defs/PaperSource"
+      },
+      "title": {
+       "type": "string"
+      },
+      "truncated": {
+       "description": "The fetch this edge came from did not reach the end of the list.",
+       "type": "boolean"
+      },
+      "truncation": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/HitTruncation"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "url": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "venue": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "versions": {
+       "description": "`hit_id`s of other versions (preprint / published) of this work.",
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "why": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "work_type": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/WorkType"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "year": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "source",
+      "title",
+      "why",
+      "edge_sources",
+      "truncated"
+     ],
+     "type": "object"
+    },
+    "ContentState": {
+     "enum": [
+      "ready",
+      "metadata_only",
+      "queued",
+      "stale",
+      "failed"
+     ],
+     "type": "string"
+    },
+    "CountKind": {
+     "description": "Scope of a returned count; candidate windows are not source-wide totals.",
+     "oneOf": [
+      {
+       "enum": [
+        "exact",
+        "unknown",
+        "candidate_window"
+       ],
+       "type": "string"
+      },
+      {
+       "const": "estimate",
+       "description": "A total reported by an upstream source but not yet proven by fetching\neverything. Merges, self-loops and unresolved rows can make the final\nexact count smaller.",
+       "type": "string"
+      }
+     ]
+    },
+    "CoverageInfo": {
+     "description": "How far each source's latest fetch got.",
+     "properties": {
+      "capped": {
+       "description": "The source cannot page further (e.g. Semantic Scholar's 10,000 cap).",
+       "type": "boolean"
+      },
+      "complete": {
+       "description": "The list was read to its end.",
+       "type": "boolean"
+      },
+      "fetched": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": "integer"
+      },
+      "finished_at": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "generation": {
+       "format": "int64",
+       "type": "integer"
+      },
+      "source": {
+       "type": "string"
+      },
+      "started_at": {
+       "type": "string"
+      },
+      "total_reported": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "source",
+      "generation",
+      "fetched",
+      "complete",
+      "capped",
+      "started_at"
+     ],
+     "type": "object"
+    },
+    "EdgeSourceInfo": {
+     "description": "Per-source evidence for one citation edge.",
+     "properties": {
+      "intents": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "is_influential": {
+       "type": [
+        "boolean",
+        "null"
+       ]
+      },
+      "source": {
+       "description": "Canonical source wire name (`openalex`, `semantic_scholar`).",
+       "type": "string"
+      }
+     },
+     "required": [
+      "source"
+     ],
+     "type": "object"
+    },
+    "HitTruncation": {
+     "properties": {
+      "authors": {
+       "description": "True if author count or any author string was shortened.",
+       "type": "boolean"
+      },
+      "title": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "title",
+      "authors"
+     ],
+     "type": "object"
+    },
+    "MatchInfo": {
+     "properties": {
+      "kind": {
+       "$ref": "#/$defs/MatchKind"
+      },
+      "score": {
+       "format": "float",
+       "type": [
+        "number",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "kind"
+     ],
+     "type": "object"
+    },
+    "MatchKind": {
+     "description": "Why a hit matched the query (agent-facing ranking signal).",
+     "enum": [
+      "exact_id",
+      "exact_title",
+      "phrase",
+      "tokens",
+      "weak"
+     ],
+     "type": "string"
+    },
+    "PaperIds": {
+     "properties": {
+      "arxiv": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "doi": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "isbn": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "openlibrary_id": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "paper_id": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "pmid": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "research_hash": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "zotero_key": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     },
+     "type": "object"
+    },
+    "PaperSource": {
+     "oneOf": [
+      {
+       "enum": [
+        "arxiv",
+        "paperseed",
+        "hugging_face",
+        "semantic_scholar",
+        "crossref",
+        "europe_pmc",
+        "dblp",
+        "core",
+        "ads",
+        "pubmed",
+        "openlibrary"
+       ],
+       "type": "string"
+      },
+      {
+       "const": "research",
+       "description": "Documents from the user's YAMS-indexed research workspace.",
+       "type": "string"
+      },
+      {
+       "const": "openalex",
+       "description": "Canonical wire name: `openalex` (aliases: `open_alex`, `oa`).",
+       "type": "string"
+      },
+      {
+       "const": "openreview",
+       "description": "Canonical wire name: `openreview` (aliases: `open_review`, `or`).",
+       "type": "string"
+      },
+      {
+       "const": "scholarapi",
+       "description": "Canonical wire name: `scholarapi` (aliases: `scholar_api`, `scholar`, \u2026).",
+       "type": "string"
+      }
+     ]
+    },
+    "SourceDiagnostic": {
+     "properties": {
+      "reason": {
+       "type": "string"
+      },
+      "source": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "source",
+      "reason"
+     ],
+     "type": "object"
+    },
+    "WorkType": {
+     "description": "The high-level category of an academic or technical work.",
+     "enum": [
+      "paper",
+      "book",
+      "chapter"
+     ],
+     "type": "string"
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "description": "List envelope for `get_citations` / `papers refs|cited-by|related`.",
+   "properties": {
+    "count_kind": {
+     "$ref": "#/$defs/CountKind"
+    },
+    "coverage": {
+     "items": {
+      "$ref": "#/$defs/CoverageInfo"
+     },
+     "type": "array"
+    },
+    "diagnostics": {
+     "$ref": "#/$defs/CitationDiagnostics"
+    },
+    "direction": {
+     "$ref": "#/$defs/CitationDirection"
+    },
+    "has_more": {
+     "type": "boolean"
+    },
+    "hit_id": {
+     "description": "`hit_id` of the paper whose neighbors are listed.",
+     "type": "string"
+    },
+    "hits": {
+     "items": {
+      "$ref": "#/$defs/CitationHit"
+     },
+     "type": "array"
+    },
+    "limit": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "next_offset": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "offset": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "total_count": {
+     "description": "Distinct cached neighbors; null unless every fetch reached the end.",
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "truncated": {
+     "description": "Some source's list was not read to its end; hits may be missing.",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "hit_id",
+    "direction",
+    "count_kind",
+    "offset",
+    "limit",
+    "has_more",
+    "truncated",
+    "hits",
+    "coverage",
+    "diagnostics"
+   ],
+   "title": "CitationsResult",
+   "type": "object"
+  }
+ },
+ "get_item": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": true,
+   "readOnlyHint": true
+  },
+  "description": "Get one Zotero item with metadata and attachment references",
+  "inputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "additionalProperties": false,
+   "properties": {
+    "key": {
+     "description": "Zotero item key",
+     "type": "string"
+    }
+   },
+   "required": [
+    "key"
+   ],
+   "type": "object"
+  },
+  "outputSchema": {
+   "$defs": {
+    "AttachmentSummary": {
+     "properties": {
+      "content_type": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "key": {
+       "type": "string"
+      },
+      "path": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "title": {
+       "type": "string"
+      },
+      "version": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "key",
+      "title"
+     ],
+     "type": "object"
+    },
+    "CreatorInput": {
+     "properties": {
+      "creator_type": {
+       "type": "string"
+      },
+      "first_name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "last_name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "creator_type"
+     ],
+     "type": "object"
+    },
+    "TagInput": {
+     "properties": {
+      "tag": {
+       "type": "string"
+      },
+      "type": {
+       "format": "uint8",
+       "maximum": 255,
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "tag"
+     ],
+     "type": "object"
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "abstract_note": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "attachments": {
+     "items": {
+      "$ref": "#/$defs/AttachmentSummary"
+     },
+     "type": "array"
+    },
+    "collections": {
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "creator_details": {
+     "items": {
+      "$ref": "#/$defs/CreatorInput"
+     },
+     "type": "array"
+    },
+    "creators": {
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "date": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "doi": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "extra": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "isbn": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "item_type": {
+     "type": "string"
+    },
+    "key": {
+     "type": "string"
+    },
+    "parent_item": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "tags": {
+     "items": {
+      "$ref": "#/$defs/TagInput"
+     },
+     "type": "array"
+    },
+    "title": {
+     "type": "string"
+    },
+    "url": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "venue": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "version": {
+     "format": "uint64",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "year": {
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "key",
+    "item_type",
+    "title",
+    "creators",
+    "tags",
+    "collections",
+    "attachments"
+   ],
+   "title": "ItemDetail",
+   "type": "object"
+  }
+ },
+ "get_item_fulltext": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Get a bounded page of indexed full-text for a Zotero attachment key. Default max_chars is 8000; use next_offset to continue. Falls back to the local Paperseed cache when the backend is unavailable.",
+  "inputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "additionalProperties": false,
+   "properties": {
+    "attachment_key": {
+     "description": "Attachment item key",
+     "type": "string"
+    },
+    "max_chars": {
+     "description": "Max characters to return (default 8000)",
+     "format": "uint",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "offset": {
+     "description": "UTF-8 byte offset for the next page (default 0)",
+     "format": "uint",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "attachment_key"
+   ],
+   "type": "object"
+  },
+  "outputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "description": "A bounded full-text response suitable for an agent context window.\n\n`offset` is an UTF-8 byte position and omitted for the first page. Call\nthe same read operation with `offset=next_offset` to continue when present.",
+   "properties": {
+    "content": {
+     "type": "string"
+    },
+    "indexed_chars": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "indexed_pages": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "item_key": {
+     "type": "string"
+    },
+    "next_offset": {
+     "format": "uint",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "offset": {
+     "format": "uint",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "total_chars": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "total_pages": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "item_key",
+    "content"
+   ],
+   "title": "FulltextPage",
+   "type": "object"
+  }
+ },
+ "get_paper_structure": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Return a structured tree for a paper in the Zotero library (metadata, sections, references, figures). Without GROBID, Zotero indexed fulltext is split best-effort into common paper sections such as Abstract, Design, Evaluation, Results, and Conclusion; otherwise the body is returned as one section.",
+  "inputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "additionalProperties": false,
+   "properties": {
+    "attachment_key": {
+     "description": "Optional attachment key. If omitted, paperbridge picks the best PDF attachment.",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "item_key": {
+     "description": "Zotero item key for the paper",
+     "type": "string"
+    }
+   },
+   "required": [
+    "item_key"
+   ],
+   "type": "object"
+  },
+  "outputSchema": {
+   "$defs": {
+    "PaperFigure": {
+     "properties": {
+      "caption": {
+       "type": "string"
+      },
+      "id": {
+       "type": "string"
+      },
+      "label": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "id",
+      "caption"
+     ],
+     "type": "object"
+    },
+    "PaperMetadata": {
+     "properties": {
+      "abstract": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "authors": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "doi": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "title": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "year": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     },
+     "type": "object"
+    },
+    "PaperReference": {
+     "properties": {
+      "authors": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "doi": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "id": {
+       "type": "string"
+      },
+      "raw": {
+       "type": "string"
+      },
+      "title": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "year": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "id",
+      "raw"
+     ],
+     "type": "object"
+    },
+    "PaperSection": {
+     "properties": {
+      "heading": {
+       "type": "string"
+      },
+      "id": {
+       "type": "string"
+      },
+      "kind": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/PaperSectionKind"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "level": {
+       "format": "uint8",
+       "maximum": 255,
+       "minimum": 0,
+       "type": "integer"
+      },
+      "subsections": {
+       "items": {
+        "$ref": "#/$defs/PaperSection"
+       },
+       "type": "array"
+      },
+      "text": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "id",
+      "heading",
+      "level",
+      "text"
+     ],
+     "type": "object"
+    },
+    "PaperSectionKind": {
+     "enum": [
+      "abstract",
+      "introduction",
+      "background",
+      "related_work",
+      "method",
+      "design",
+      "implementation",
+      "evaluation",
+      "results",
+      "discussion",
+      "limitations",
+      "conclusion",
+      "acknowledgements",
+      "references",
+      "appendix",
+      "other"
+     ],
+     "type": "string"
+    },
+    "PaperStructureSource": {
+     "oneOf": [
+      {
+       "properties": {
+        "kind": {
+         "const": "grobid",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "kind": {
+         "const": "zotero_fulltext",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "kind": {
+         "const": "grobid_unavailable",
+         "type": "string"
+        },
+        "reason": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "reason"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "kind": {
+         "const": "paperseed_fulltext",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "kind": {
+         "const": "research_fulltext",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "kind": {
+         "const": "direct_pdf_text",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "kind": {
+         "const": "zotero_pdf_text",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind"
+       ],
+       "type": "object"
+      }
+     ]
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "attachment_key": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "figures": {
+     "items": {
+      "$ref": "#/$defs/PaperFigure"
+     },
+     "type": "array"
+    },
+    "item_key": {
+     "type": "string"
+    },
+    "metadata": {
+     "$ref": "#/$defs/PaperMetadata"
+    },
+    "references": {
+     "items": {
+      "$ref": "#/$defs/PaperReference"
+     },
+     "type": "array"
+    },
+    "sections": {
+     "items": {
+      "$ref": "#/$defs/PaperSection"
+     },
+     "type": "array"
+    },
+    "source": {
+     "$ref": "#/$defs/PaperStructureSource"
+    }
+   },
+   "required": [
+    "item_key",
+    "metadata",
+    "source"
+   ],
+   "title": "PaperStructure",
+   "type": "object"
+  }
+ },
+ "get_pdf_text": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Get a bounded page of PDF text for a Zotero attachment key. Default max_chars is 8000; use next_offset to continue. Falls back to the local Paperseed cache when the backend is unavailable.",
+  "inputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "additionalProperties": false,
+   "properties": {
+    "attachment_key": {
+     "description": "Attachment item key",
+     "type": "string"
+    },
+    "max_chars": {
+     "description": "Max characters to return (default 8000)",
+     "format": "uint",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "offset": {
+     "description": "UTF-8 byte offset for the next page (default 0)",
+     "format": "uint",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "attachment_key"
+   ],
+   "type": "object"
+  },
+  "outputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "description": "A bounded full-text response suitable for an agent context window.\n\n`offset` is an UTF-8 byte position and omitted for the first page. Call\nthe same read operation with `offset=next_offset` to continue when present.",
+   "properties": {
+    "content": {
+     "type": "string"
+    },
+    "indexed_chars": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "indexed_pages": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "item_key": {
+     "type": "string"
+    },
+    "next_offset": {
+     "format": "uint",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "offset": {
+     "format": "uint",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "total_chars": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "total_pages": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "item_key",
+    "content"
+   ],
+   "title": "FulltextPage",
+   "type": "object"
+  }
+ },
+ "list_collections": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": true,
+   "readOnlyHint": true
+  },
+  "description": "List collections in the configured Zotero library. Returns {total_count,offset,limit,has_more,next_offset,hits}.",
+  "inputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "additionalProperties": false,
+   "properties": {
+    "limit": {
+     "description": "Page size (1-100, default 10)",
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "offset": {
+     "description": "Pagination offset (canonical; alias: start)",
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "start": {
+     "description": "Pagination offset alias (prefer offset)",
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "top_only": {
+     "description": "If true, list only top-level collections",
+     "type": [
+      "boolean",
+      "null"
+     ]
+    }
+   },
+   "type": "object"
+  },
+  "outputSchema": {
+   "$defs": {
+    "CollectionSummary": {
+     "properties": {
+      "item_count": {
+       "format": "uint32",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      },
+      "key": {
+       "type": "string"
+      },
+      "name": {
+       "type": "string"
+      },
+      "parent_collection": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "version": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "key",
+      "name"
+     ],
+     "type": "object"
+    },
+    "CountKind": {
+     "description": "Scope of a returned count; candidate windows are not source-wide totals.",
+     "oneOf": [
+      {
+       "enum": [
+        "exact",
+        "unknown",
+        "candidate_window"
+       ],
+       "type": "string"
+      },
+      {
+       "const": "estimate",
+       "description": "A total reported by an upstream source but not yet proven by fetching\neverything. Merges, self-loops and unresolved rows can make the final\nexact count smaller.",
+       "type": "string"
+      }
+     ]
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "description": "Paginated list envelope for collections.",
+   "properties": {
+    "count_kind": {
+     "$ref": "#/$defs/CountKind"
+    },
+    "has_more": {
+     "type": "boolean"
+    },
+    "hits": {
+     "items": {
+      "$ref": "#/$defs/CollectionSummary"
+     },
+     "type": "array"
+    },
+    "limit": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "next_offset": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "offset": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "total_count": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "count_kind",
+    "offset",
+    "limit",
+    "has_more",
+    "hits"
+   ],
+   "title": "CollectionListResult",
+   "type": "object"
+  }
+ },
+ "open_paper": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Open a paper by hit_id (including research: YAMS hashes), DOI, arXiv id, ISBN, Zotero item_key, paperseed paper_id, attachment_key, or HTTP(S) URL. want: metadata|fulltext|structure|chunks|toc|chapter. Fulltext is truncated (default max_chars=8000). Prefer this after search_papers.",
+  "inputSchema": {
+   "$defs": {
+    "OpenWant": {
+     "enum": [
+      "metadata",
+      "fulltext",
+      "structure",
+      "chunks",
+      "toc",
+      "chapter"
+     ],
+     "type": "string"
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "additionalProperties": false,
+   "dependentSchemas": {
+    "selector": {
+     "if": {
+      "properties": {
+       "selector": {
+        "type": "string"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "want": {
+        "contains": {
+         "const": "structure"
+        },
+        "type": "array"
+       }
+      },
+      "required": [
+       "want"
+      ]
+     }
+    }
+   },
+   "oneOf": [
+    {
+     "allOf": [
+      {
+       "properties": {
+        "hit_id": {
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": [
+        "hit_id"
+       ]
+      },
+      {
+       "not": {
+        "anyOf": [
+         {
+          "properties": {
+           "doi": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "doi"
+          ]
+         },
+         {
+          "properties": {
+           "arxiv_id": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "arxiv_id"
+          ]
+         },
+         {
+          "properties": {
+           "isbn": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "isbn"
+          ]
+         },
+         {
+          "properties": {
+           "item_key": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "item_key"
+          ]
+         },
+         {
+          "properties": {
+           "paper_id": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "paper_id"
+          ]
+         },
+         {
+          "properties": {
+           "attachment_key": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "attachment_key"
+          ]
+         },
+         {
+          "properties": {
+           "url": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "url"
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "allOf": [
+      {
+       "properties": {
+        "doi": {
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": [
+        "doi"
+       ]
+      },
+      {
+       "not": {
+        "anyOf": [
+         {
+          "properties": {
+           "hit_id": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "hit_id"
+          ]
+         },
+         {
+          "properties": {
+           "arxiv_id": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "arxiv_id"
+          ]
+         },
+         {
+          "properties": {
+           "isbn": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "isbn"
+          ]
+         },
+         {
+          "properties": {
+           "item_key": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "item_key"
+          ]
+         },
+         {
+          "properties": {
+           "paper_id": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "paper_id"
+          ]
+         },
+         {
+          "properties": {
+           "attachment_key": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "attachment_key"
+          ]
+         },
+         {
+          "properties": {
+           "url": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "url"
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "allOf": [
+      {
+       "properties": {
+        "arxiv_id": {
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": [
+        "arxiv_id"
+       ]
+      },
+      {
+       "not": {
+        "anyOf": [
+         {
+          "properties": {
+           "hit_id": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "hit_id"
+          ]
+         },
+         {
+          "properties": {
+           "doi": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "doi"
+          ]
+         },
+         {
+          "properties": {
+           "isbn": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "isbn"
+          ]
+         },
+         {
+          "properties": {
+           "item_key": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "item_key"
+          ]
+         },
+         {
+          "properties": {
+           "paper_id": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "paper_id"
+          ]
+         },
+         {
+          "properties": {
+           "attachment_key": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "attachment_key"
+          ]
+         },
+         {
+          "properties": {
+           "url": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "url"
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "allOf": [
+      {
+       "properties": {
+        "isbn": {
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": [
+        "isbn"
+       ]
+      },
+      {
+       "not": {
+        "anyOf": [
+         {
+          "properties": {
+           "hit_id": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "hit_id"
+          ]
+         },
+         {
+          "properties": {
+           "doi": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "doi"
+          ]
+         },
+         {
+          "properties": {
+           "arxiv_id": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "arxiv_id"
+          ]
+         },
+         {
+          "properties": {
+           "item_key": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "item_key"
+          ]
+         },
+         {
+          "properties": {
+           "paper_id": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "paper_id"
+          ]
+         },
+         {
+          "properties": {
+           "attachment_key": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "attachment_key"
+          ]
+         },
+         {
+          "properties": {
+           "url": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "url"
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "allOf": [
+      {
+       "properties": {
+        "item_key": {
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": [
+        "item_key"
+       ]
+      },
+      {
+       "not": {
+        "anyOf": [
+         {
+          "properties": {
+           "hit_id": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "hit_id"
+          ]
+         },
+         {
+          "properties": {
+           "doi": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "doi"
+          ]
+         },
+         {
+          "properties": {
+           "arxiv_id": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "arxiv_id"
+          ]
+         },
+         {
+          "properties": {
+           "isbn": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "isbn"
+          ]
+         },
+         {
+          "properties": {
+           "paper_id": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "paper_id"
+          ]
+         },
+         {
+          "properties": {
+           "url": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "url"
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "allOf": [
+      {
+       "properties": {
+        "paper_id": {
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": [
+        "paper_id"
+       ]
+      },
+      {
+       "not": {
+        "anyOf": [
+         {
+          "properties": {
+           "hit_id": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "hit_id"
+          ]
+         },
+         {
+          "properties": {
+           "doi": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "doi"
+          ]
+         },
+         {
+          "properties": {
+           "arxiv_id": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "arxiv_id"
+          ]
+         },
+         {
+          "properties": {
+           "isbn": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "isbn"
+          ]
+         },
+         {
+          "properties": {
+           "item_key": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "item_key"
+          ]
+         },
+         {
+          "properties": {
+           "attachment_key": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "attachment_key"
+          ]
+         },
+         {
+          "properties": {
+           "url": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "url"
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "allOf": [
+      {
+       "properties": {
+        "attachment_key": {
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": [
+        "attachment_key"
+       ]
+      },
+      {
+       "not": {
+        "anyOf": [
+         {
+          "properties": {
+           "hit_id": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "hit_id"
+          ]
+         },
+         {
+          "properties": {
+           "doi": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "doi"
+          ]
+         },
+         {
+          "properties": {
+           "arxiv_id": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "arxiv_id"
+          ]
+         },
+         {
+          "properties": {
+           "isbn": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "isbn"
+          ]
+         },
+         {
+          "properties": {
+           "item_key": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "item_key"
+          ]
+         },
+         {
+          "properties": {
+           "paper_id": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "paper_id"
+          ]
+         },
+         {
+          "properties": {
+           "url": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "url"
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "allOf": [
+      {
+       "properties": {
+        "url": {
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": [
+        "url"
+       ]
+      },
+      {
+       "not": {
+        "anyOf": [
+         {
+          "properties": {
+           "hit_id": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "hit_id"
+          ]
+         },
+         {
+          "properties": {
+           "doi": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "doi"
+          ]
+         },
+         {
+          "properties": {
+           "arxiv_id": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "arxiv_id"
+          ]
+         },
+         {
+          "properties": {
+           "isbn": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "isbn"
+          ]
+         },
+         {
+          "properties": {
+           "item_key": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "item_key"
+          ]
+         },
+         {
+          "properties": {
+           "paper_id": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "paper_id"
+          ]
+         },
+         {
+          "properties": {
+           "attachment_key": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "attachment_key"
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "properties": {
+    "arxiv_id": {
+     "description": "arXiv id to open",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "attachment_key": {
+     "description": "Zotero attachment key (low-level)",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "chapter": {
+     "description": "Chapter number to open (requires want to include chapter, fulltext, or chunks)",
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "doi": {
+     "description": "DOI to open",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "hit_id": {
+     "description": "Stable hit_id from search_papers (research:\u2026, arxiv:\u2026, doi:\u2026, isbn:\u2026, paperseed:\u2026, url:\u2026)",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "isbn": {
+     "description": "ISBN of the book to open",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "item_key": {
+     "description": "Zotero item key",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "max_chars": {
+     "description": "Content character budget per requested view (default 8000, max 32000)",
+     "format": "uint",
+     "maximum": 32000,
+     "minimum": 1,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "max_chars_per_chunk": {
+     "description": "Chunk size when want includes chunks (default 1200)",
+     "format": "uint",
+     "maximum": 32000,
+     "minimum": 1,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "offset": {
+     "description": "UTF-8 byte offset for fulltext/chunks or selected structure string (default 0)",
+     "format": "uint",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "paper_id": {
+     "description": "Paperseed / cache paper id",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "selector": {
+     "description": "Optional PaperStructure selector when want includes structure",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "url": {
+     "description": "Direct HTTP(S) paper or PDF URL",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "want": {
+     "description": "What to return: metadata | fulltext | structure | chunks | toc | chapter (default metadata)",
+     "items": {
+      "$ref": "#/$defs/OpenWant"
+     },
+     "type": [
+      "array",
+      "null"
+     ]
+    }
+   },
+   "title": "OpenPaperParams",
+   "type": "object"
+  },
+  "outputSchema": {
+   "$defs": {
+    "BookChapter": {
+     "description": "A chapter or major structural unit of a technical book.",
+     "properties": {
+      "end_page": {
+       "description": "End page number if known.",
+       "format": "uint32",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      },
+      "id": {
+       "description": "Unique chapter identifier (e.g. \"ch-1\", \"entry-1\").",
+       "type": "string"
+      },
+      "number": {
+       "description": "1-based chapter number when known.",
+       "format": "uint32",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      },
+      "start_page": {
+       "description": "Start page number if known.",
+       "format": "uint32",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      },
+      "subsections": {
+       "description": "Nested subheadings or sections.",
+       "items": {
+        "$ref": "#/$defs/BookChapter"
+       },
+       "type": "array"
+      },
+      "title": {
+       "description": "Chapter title / heading.",
+       "type": "string"
+      }
+     },
+     "required": [
+      "id",
+      "title"
+     ],
+     "type": "object"
+    },
+    "BookToc": {
+     "description": "Table of Contents (TOC) structure for navigating a book without loading its full text.",
+     "properties": {
+      "authors": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "chapters": {
+       "items": {
+        "$ref": "#/$defs/BookChapter"
+       },
+       "type": "array"
+      },
+      "isbn": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "title": {
+       "type": "string"
+      },
+      "total_chapters": {
+       "format": "uint",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "title",
+      "chapters"
+     ],
+     "type": "object"
+    },
+    "ErrorEnvelope": {
+     "description": "Shared CLI/MCP error contract. Recovery actions are safe reads, never writes.",
+     "properties": {
+      "error": {
+       "type": "string"
+      },
+      "reason": {
+       "type": "string"
+      },
+      "recovery": {
+       "items": {
+        "$ref": "#/$defs/RecoveryAction"
+       },
+       "type": "array"
+      },
+      "retryable": {
+       "type": "boolean"
+      },
+      "try": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      }
+     },
+     "required": [
+      "error",
+      "reason",
+      "try",
+      "retryable",
+      "recovery"
+     ],
+     "type": "object"
+    },
+    "FulltextPage": {
+     "description": "A bounded full-text response suitable for an agent context window.\n\n`offset` is an UTF-8 byte position and omitted for the first page. Call\nthe same read operation with `offset=next_offset` to continue when present.",
+     "properties": {
+      "content": {
+       "type": "string"
+      },
+      "indexed_chars": {
+       "format": "uint32",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      },
+      "indexed_pages": {
+       "format": "uint32",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      },
+      "item_key": {
+       "type": "string"
+      },
+      "next_offset": {
+       "format": "uint",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      },
+      "offset": {
+       "format": "uint",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      },
+      "total_chars": {
+       "format": "uint32",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      },
+      "total_pages": {
+       "format": "uint32",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "item_key",
+      "content"
+     ],
+     "type": "object"
+    },
+    "RecoveryAction": {
+     "properties": {
+      "arguments": true,
+      "tool": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "tool",
+      "arguments"
+     ],
+     "type": "object"
+    },
+    "VoxTextPayload": {
+     "properties": {
+      "chunk_count": {
+       "format": "uint",
+       "minimum": 0,
+       "type": "integer"
+      },
+      "chunks": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "source": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "source",
+      "chunk_count",
+      "chunks"
+     ],
+     "type": "object"
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "description": "The selected structure and metadata vary by identifier and selector.",
+   "properties": {
+    "chapter": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "chapter_title": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "chunks": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/VoxTextPayload"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "chunks_page": true,
+    "content_provenance": true,
+    "fulltext": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/FulltextPage"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "metadata": true,
+    "metadata_error": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/ErrorEnvelope"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "metadata_page": true,
+    "metadata_status": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "resolved": true,
+    "structure": true,
+    "structure_page": true,
+    "structure_provenance": true,
+    "toc": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/BookToc"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "toc_error": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/ErrorEnvelope"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "toc_status": {
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "resolved"
+   ],
+   "title": "OpenOutput",
+   "type": "object"
+  }
+ },
+ "prepare_item_for_vox": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Select an attachment for a Zotero item, fetch text, and return Vox-ready chunks",
+  "inputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "attachment_key": {
+     "description": "Optional specific attachment key to use",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "item_key": {
+     "description": "Zotero item key",
+     "type": "string"
+    },
+    "max_chars_per_chunk": {
+     "description": "Maximum characters per chunk (default 1200)",
+     "format": "uint",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "item_key"
+   ],
+   "type": "object"
+  },
+  "outputSchema": {
+   "$defs": {
+    "AttachmentSummary": {
+     "properties": {
+      "content_type": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "key": {
+       "type": "string"
+      },
+      "path": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "title": {
+       "type": "string"
+      },
+      "version": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "key",
+      "title"
+     ],
+     "type": "object"
+    },
+    "VoxTextPayload": {
+     "properties": {
+      "chunk_count": {
+       "format": "uint",
+       "minimum": 0,
+       "type": "integer"
+      },
+      "chunks": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "source": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "source",
+      "chunk_count",
+      "chunks"
+     ],
+     "type": "object"
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "attachment": {
+     "$ref": "#/$defs/AttachmentSummary"
+    },
+    "indexed_chars": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "indexed_pages": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "item_key": {
+     "type": "string"
+    },
+    "item_title": {
+     "type": "string"
+    },
+    "total_chars": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "total_pages": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "vox": {
+     "$ref": "#/$defs/VoxTextPayload"
+    }
+   },
+   "required": [
+    "item_key",
+    "item_title",
+    "attachment",
+    "vox"
+   ],
+   "title": "ItemVoxPayload",
+   "type": "object"
+  }
+ },
+ "prepare_paper_for_skill": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Generate a deterministic SKILL.md scaffold (YAML frontmatter + markdown body) from a paper's parsed structure. Maps abstract \u2192 'When to use', method/design/implementation \u2192 'Method', evaluation/results \u2192 'Evaluation', plus limitations and key references. Accepts a Zotero item key or a cached Paperseed paper ID. The output is a scaffold for an agent to refine into a real operating procedure, not a finished skill.",
+  "inputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "attachment_key": {
+     "description": "Optional attachment key override",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "item_key": {
+     "description": "Zotero item key or cached Paperseed paper ID for the paper to scaffold",
+     "type": "string"
+    }
+   },
+   "required": [
+    "item_key"
+   ],
+   "type": "object"
+  },
+  "outputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "description": "A deterministic SKILL.md scaffold generated from a `PaperStructure`.\n\n`name` and `description` are the YAML frontmatter fields; `markdown` is the\nfull skill document (frontmatter + body). paperbridge only produces a\nscaffold \u2014 mechanical mapping of paper structure to markdown \u2014 leaving the\nprocedural judgment to the consuming agent.",
+   "properties": {
+    "description": {
+     "type": "string"
+    },
+    "markdown": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "name",
+    "description",
+    "markdown"
+   ],
+   "title": "SkillPayload",
+   "type": "object"
+  }
+ },
+ "prepare_search_result_for_vox": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Search external papers (then cache/Zotero fallback), pick one result by index, and return Vox-ready chunks. Prefer open_paper for plain fulltext/structure.",
+  "inputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "item_type": {
+     "description": "Item type filter (e.g. journalArticle)",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "max_chars_per_chunk": {
+     "description": "Maximum characters per chunk (default 1200)",
+     "format": "uint",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "q": {
+     "description": "Search query",
+     "type": "string"
+    },
+    "qmode": {
+     "description": "Query mode (e.g. titleCreatorYear, everything)",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "result_index": {
+     "description": "0-based index within search results (default 0)",
+     "format": "uint",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "search_limit": {
+     "description": "How many items to fetch from search (default 5)",
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "tag": {
+     "description": "Tag filter",
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "q"
+   ],
+   "type": "object"
+  },
+  "outputSchema": {
+   "$defs": {
+    "AttachmentSummary": {
+     "properties": {
+      "content_type": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "key": {
+       "type": "string"
+      },
+      "path": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "title": {
+       "type": "string"
+      },
+      "version": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "key",
+      "title"
+     ],
+     "type": "object"
+    },
+    "ItemSummary": {
+     "properties": {
+      "creators": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "doi": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "item_type": {
+       "type": "string"
+      },
+      "key": {
+       "type": "string"
+      },
+      "title": {
+       "type": "string"
+      },
+      "url": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "year": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "key",
+      "item_type",
+      "title",
+      "creators"
+     ],
+     "type": "object"
+    },
+    "ItemVoxPayload": {
+     "properties": {
+      "attachment": {
+       "$ref": "#/$defs/AttachmentSummary"
+      },
+      "indexed_chars": {
+       "format": "uint32",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      },
+      "indexed_pages": {
+       "format": "uint32",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      },
+      "item_key": {
+       "type": "string"
+      },
+      "item_title": {
+       "type": "string"
+      },
+      "total_chars": {
+       "format": "uint32",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      },
+      "total_pages": {
+       "format": "uint32",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      },
+      "vox": {
+       "$ref": "#/$defs/VoxTextPayload"
+      }
+     },
+     "required": [
+      "item_key",
+      "item_title",
+      "attachment",
+      "vox"
+     ],
+     "type": "object"
+    },
+    "VoxTextPayload": {
+     "properties": {
+      "chunk_count": {
+       "format": "uint",
+       "minimum": 0,
+       "type": "integer"
+      },
+      "chunks": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "source": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "source",
+      "chunk_count",
+      "chunks"
+     ],
+     "type": "object"
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "prepared": {
+     "$ref": "#/$defs/ItemVoxPayload"
+    },
+    "query": {
+     "type": "string"
+    },
+    "result_count": {
+     "format": "uint",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "result_index": {
+     "format": "uint",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "selected_item": {
+     "$ref": "#/$defs/ItemSummary"
+    }
+   },
+   "required": [
+    "query",
+    "result_index",
+    "result_count",
+    "selected_item",
+    "prepared"
+   ],
+   "title": "SearchVoxPayload",
+   "type": "object"
+  }
+ },
+ "prepare_vox_text": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Prepare normalized text chunks for Vox read-aloud without calling Vox directly",
+  "inputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "attachment_key": {
+     "description": "Attachment key to fetch fulltext from Zotero",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "max_chars_per_chunk": {
+     "description": "Maximum characters per chunk (default 1200)",
+     "format": "uint",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "source_label": {
+     "description": "Optional source label",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "text": {
+     "description": "Raw text to split for Vox",
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "type": "object"
+  },
+  "outputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "chunk_count": {
+     "format": "uint",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "chunks": {
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "source": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "source",
+    "chunk_count",
+    "chunks"
+   ],
+   "title": "VoxTextPayload",
+   "type": "object"
+  }
+ },
+ "query_paper": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Evaluate a dotted-path selector against PaperStructure and return the matching subtree. Top-level keys: item_key, attachment_key, metadata, sections, references, figures, source. metadata sub-keys: title, authors, abstract, doi, year. Section sub-keys include id, heading, kind, level, text. Examples: 'metadata.title', 'metadata.abstract', 'sections[0].heading', 'sections[2].kind', 'references[3].doi'.",
+  "inputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "additionalProperties": false,
+   "properties": {
+    "attachment_key": {
+     "description": "Optional attachment key override",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "item_key": {
+     "description": "Zotero item key for the paper",
+     "type": "string"
+    },
+    "selector": {
+     "description": "Dotted-path selector against the PaperStructure JSON. Examples: 'metadata.title', 'sections[0].heading', 'references[3].doi'.",
+     "type": "string"
+    }
+   },
+   "required": [
+    "item_key",
+    "selector"
+   ],
+   "type": "object"
+  },
+  "outputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "value": {
+     "description": "Selected JSON value (scalar, array, or object)."
+    }
+   },
+   "required": [
+    "value"
+   ],
+   "title": "SelectionOutput",
+   "type": "object"
+  }
+ },
+ "resolve_doi": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": true,
+   "readOnlyHint": true
+  },
+  "description": "Resolve a DOI via Crossref and return structured citation metadata (title, authors, year, journal, abstract) plus retraction/correction notices from Crossref updated-by. When Crossref lists no retraction, also checks OpenAlex is_retracted (bounded, best-effort); notices_checked/notices_failed report which checks ran.",
+  "inputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "doi": {
+     "description": "DOI string to resolve (e.g. 10.1038/nature12373)",
+     "type": "string"
+    }
+   },
+   "required": [
+    "doi"
+   ],
+   "type": "object"
+  },
+  "outputSchema": {
+   "$defs": {
+    "WorkNotice": {
+     "description": "One editorial notice attached to a work (Crossref `updated-by` entry).",
+     "properties": {
+      "date": {
+       "description": "`YYYY`, `YYYY-MM` or `YYYY-MM-DD`.",
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "notice_doi": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "source": {
+       "description": "Who asserted the notice, e.g. `retraction-watch` or `publisher`.",
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "type": {
+       "description": "Crossref update type as published, e.g. `retraction`, `correction`,\n`expression_of_concern`.",
+       "type": "string"
+      }
+     },
+     "required": [
+      "type"
+     ],
+     "type": "object"
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "abstract_note": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "article_number": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "authors": {
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "booktitle": {
+     "description": "Conference proceedings or book title for proceedings/chapter works.",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "container_title": {
+     "description": "Primary venue title from Crossref `container-title` (journal, proceedings, or book).",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "doi": {
+     "type": "string"
+    },
+    "issue": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "item_type": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "journal": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "notices": {
+     "description": "Retraction/correction notices from Crossref `updated-by`. Omitted when empty.",
+     "items": {
+      "$ref": "#/$defs/WorkNotice"
+     },
+     "type": "array"
+    },
+    "notices_checked": {
+     "description": "Sources whose notice check succeeded for this response (`crossref`,\n`openalex`). Present on `resolve_doi`/`open_paper`; an absent source was\nskipped or failed, so empty `notices` is not proof of a clean record.",
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "notices_failed": {
+     "description": "Sources whose notice check failed or timed out. Omitted when empty.",
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "oa_pdf_url": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "openalex_only_retracted": {
+     "description": "`true` only when OpenAlex marks the work retracted and Crossref has no\nretraction notice; an unconfirmed secondary signal. Omitted otherwise.",
+     "type": [
+      "boolean",
+      "null"
+     ]
+    },
+    "page": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "publisher": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "publisher_location": {
+     "description": "Publisher address from Crossref `publisher-location` (maps to BibTeX `address`).",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "resource_url": {
+     "description": "The publisher's landing page (Crossref `resource.primary.URL`).",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "title": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "url": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "volume": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "year": {
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "doi",
+    "authors"
+   ],
+   "title": "CrossrefWork",
+   "type": "object"
+  }
+ },
+ "resolve_source_access": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": true,
+   "readOnlyHint": true
+  },
+  "description": "Resolve a DOI or source URL through optional institutional access. Provide exactly one of doi or url. Checks a configured OpenURL holdings resolver, returns ranked full-text access options, and reports whether browser authentication may be required.",
+  "inputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "doi": {
+     "description": "DOI to resolve before selecting an access route",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "url": {
+     "description": "Publisher, article, or PDF URL to route",
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "type": "object"
+  },
+  "outputSchema": {
+   "$defs": {
+    "AccessOption": {
+     "properties": {
+      "authentication_required": {
+       "type": "boolean"
+      },
+      "auto_open": {
+       "description": "True only when the outer URL belongs to the configured resolver or\nauthentication gateway and is safe for automatic browser launch.",
+       "type": "boolean"
+      },
+      "destination_url": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "provider": {
+       "type": "string"
+      },
+      "url": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "provider",
+      "url",
+      "authentication_required",
+      "auto_open"
+     ],
+     "type": "object"
+    },
+    "HoldingsStatus": {
+     "enum": [
+      "not_checked",
+      "available",
+      "unavailable",
+      "unparsed",
+      "error"
+     ],
+     "type": "string"
+    },
+    "InstitutionAccessMode": {
+     "enum": [
+      "off",
+      "fallback",
+      "prefer"
+     ],
+     "type": "string"
+    },
+    "InstitutionGatewayKind": {
+     "oneOf": [
+      {
+       "enum": [
+        "ezproxy",
+        "open_athens"
+       ],
+       "type": "string"
+      },
+      {
+       "const": "open_url",
+       "description": "Retained for backward-compatible JSON. New profiles report OpenURL\nthrough `resolver` instead of treating it as an authentication gateway.",
+       "type": "string"
+      }
+     ]
+    },
+    "InstitutionResolverKind": {
+     "enum": [
+      "open_url"
+     ],
+     "type": "string"
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "access_options": {
+     "items": {
+      "$ref": "#/$defs/AccessOption"
+     },
+     "type": "array"
+    },
+    "authentication_required": {
+     "type": "boolean"
+    },
+    "browser_open_allowed": {
+     "type": "boolean"
+    },
+    "gateway": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/InstitutionGatewayKind"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "holdings_status": {
+     "$ref": "#/$defs/HoldingsStatus"
+    },
+    "institution_url": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "mode": {
+     "$ref": "#/$defs/InstitutionAccessMode"
+    },
+    "resolver": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/InstitutionResolverKind"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "resolver_error": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "selected_url": {
+     "type": "string"
+    },
+    "target_url": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "mode",
+    "target_url",
+    "selected_url",
+    "holdings_status",
+    "authentication_required",
+    "browser_open_allowed"
+   ],
+   "title": "SourceAccessResolution",
+   "type": "object"
+  }
+ },
+ "search_items": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": true,
+   "readOnlyHint": true
+  },
+  "description": "Search items in the configured Zotero library. Returns a paginated envelope {query,total_count,offset,limit,has_more,next_offset,hits}.",
+  "inputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "additionalProperties": false,
+   "properties": {
+    "item_type": {
+     "description": "Item type filter (e.g. journalArticle)",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "limit": {
+     "description": "Page size (1-100, default 10)",
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "offset": {
+     "description": "Pagination offset (canonical; alias: start)",
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "q": {
+     "description": "Quick search query (alias of query)",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "qmode": {
+     "description": "Query mode (e.g. titleCreatorYear, everything)",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "query": {
+     "description": "Quick search query (canonical; alias: q)",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "start": {
+     "description": "Pagination offset alias (prefer offset)",
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "tag": {
+     "description": "Tag filter",
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "type": "object"
+  },
+  "outputSchema": {
+   "$defs": {
+    "CountKind": {
+     "description": "Scope of a returned count; candidate windows are not source-wide totals.",
+     "oneOf": [
+      {
+       "enum": [
+        "exact",
+        "unknown",
+        "candidate_window"
+       ],
+       "type": "string"
+      },
+      {
+       "const": "estimate",
+       "description": "A total reported by an upstream source but not yet proven by fetching\neverything. Merges, self-loops and unresolved rows can make the final\nexact count smaller.",
+       "type": "string"
+      }
+     ]
+    },
+    "ItemSummary": {
+     "properties": {
+      "creators": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "doi": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "item_type": {
+       "type": "string"
+      },
+      "key": {
+       "type": "string"
+      },
+      "title": {
+       "type": "string"
+      },
+      "url": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "year": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "key",
+      "item_type",
+      "title",
+      "creators"
+     ],
+     "type": "object"
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "description": "Paginated list envelope for library item search.",
+   "properties": {
+    "count_kind": {
+     "$ref": "#/$defs/CountKind"
+    },
+    "has_more": {
+     "type": "boolean"
+    },
+    "hits": {
+     "items": {
+      "$ref": "#/$defs/ItemSummary"
+     },
+     "type": "array"
+    },
+    "limit": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "next_offset": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "offset": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "query": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "total_count": {
+     "description": "Null unless the complete library result count is proven.",
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "count_kind",
+    "offset",
+    "limit",
+    "has_more",
+    "hits"
+   ],
+   "title": "ItemListResult",
+   "type": "object"
+  }
+ },
+ "search_papers": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Search the YAMS research workspace, Paperseed cache, and external paper sources. Returns compact hits by default with hit_id, match, access/content_state, next, diagnostics, has_more. Use detail=full for abstracts. Page with limit (default 10) + offset; use limit_per_source for fan-out.",
+  "inputSchema": {
+   "$defs": {
+    "PaperSource": {
+     "oneOf": [
+      {
+       "enum": [
+        "arxiv",
+        "paperseed",
+        "hugging_face",
+        "semantic_scholar",
+        "crossref",
+        "europe_pmc",
+        "dblp",
+        "core",
+        "ads",
+        "pubmed",
+        "openlibrary"
+       ],
+       "type": "string"
+      },
+      {
+       "const": "research",
+       "description": "Documents from the user's YAMS-indexed research workspace.",
+       "type": "string"
+      },
+      {
+       "const": "openalex",
+       "description": "Canonical wire name: `openalex` (aliases: `open_alex`, `oa`).",
+       "type": "string"
+      },
+      {
+       "const": "openreview",
+       "description": "Canonical wire name: `openreview` (aliases: `open_review`, `or`).",
+       "type": "string"
+      },
+      {
+       "const": "scholarapi",
+       "description": "Canonical wire name: `scholarapi` (aliases: `scholar_api`, `scholar`, \u2026).",
+       "type": "string"
+      }
+     ]
+    },
+    "SearchCacheMode": {
+     "oneOf": [
+      {
+       "const": "auto",
+       "description": "Default behavior: use cache annotations and surface cache-only hits only\nwhen they pass a strong relevance gate.",
+       "type": "string"
+      },
+      {
+       "const": "include",
+       "description": "Blend cached papers into the main result list.",
+       "type": "string"
+      },
+      {
+       "const": "only",
+       "description": "Search only the local Paperseed cache.",
+       "type": "string"
+      },
+      {
+       "const": "off",
+       "description": "Do not query or annotate the local cache.",
+       "type": "string"
+      }
+     ]
+    },
+    "SearchDetail": {
+     "description": "How much detail to return for paper search hits.",
+     "oneOf": [
+      {
+       "const": "compact",
+       "description": "Title, authors (capped), year, ids, match, access, next \u2014 no full abstract.",
+       "type": "string"
+      },
+      {
+       "const": "full",
+       "description": "Full hit fields including abstract (still respects abstract_max_chars when set).",
+       "type": "string"
+      }
+     ]
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "additionalProperties": false,
+   "anyOf": [
+    {
+     "properties": {
+      "query": {
+       "minLength": 1,
+       "type": "string"
+      }
+     },
+     "required": [
+      "query"
+     ]
+    },
+    {
+     "properties": {
+      "q": {
+       "minLength": 1,
+       "type": "string"
+      }
+     },
+     "required": [
+      "q"
+     ]
+    }
+   ],
+   "properties": {
+    "abstract_max_chars": {
+     "description": "Abstract cap in full detail (default 280 chars; 0 means unlimited; ignored in compact)",
+     "format": "uint",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "cache": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/SearchCacheMode"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "Local cache behavior: auto, include, only, or off (default auto)"
+    },
+    "detail": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/SearchDetail"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "compact (default) omits full abstracts; full includes them"
+    },
+    "limit": {
+     "description": "Page size (default 10, max 50). Not per-source \u2014 use limit_per_source for that.",
+     "format": "uint32",
+     "maximum": 50,
+     "minimum": 1,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "limit_per_source": {
+     "description": "Fixed candidate prefix per source (default 10, max 200); restart pagination to broaden",
+     "format": "uint32",
+     "maximum": 200,
+     "minimum": 1,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "offset": {
+     "description": "Zero-based offset into the merged result list (default 0)",
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "q": {
+     "description": "Free-text search query alias of query",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "query": {
+     "description": "Free-text search query (canonical)",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "sources": {
+     "description": "Optional scoping to specific sources; defaults to all enabled sources. Canonical names: research, arxiv, paperseed, crossref, openalex, europe_pmc, dblp, openreview, pubmed, hugging_face, semantic_scholar, core, ads, scholarapi",
+     "items": {
+      "$ref": "#/$defs/PaperSource"
+     },
+     "type": [
+      "array",
+      "null"
+     ]
+    },
+    "timeout_ms": {
+     "description": "Per-source timeout in milliseconds (default 8000)",
+     "format": "uint64",
+     "maximum": 60000,
+     "minimum": 1,
+     "type": [
+      "integer",
+      "null"
+     ]
+    }
+   },
+   "title": "SearchPapersParams",
+   "type": "object"
+  },
+  "outputSchema": {
+   "$defs": {
+    "AccessInfo": {
+     "properties": {
+      "cached": {
+       "type": "boolean"
+      },
+      "content_state": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/ContentState"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "full_text": {
+       "type": "boolean"
+      },
+      "pdf": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "pdf",
+      "cached",
+      "full_text"
+     ],
+     "type": "object"
+    },
+    "CachedPaperSummary": {
+     "properties": {
+      "cached": {
+       "type": "boolean"
+      },
+      "has_full_text": {
+       "type": "boolean"
+      },
+      "paper_id": {
+       "type": "string"
+      },
+      "yams_indexed": {
+       "default": false,
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "paper_id",
+      "cached",
+      "has_full_text"
+     ],
+     "type": "object"
+    },
+    "ContentState": {
+     "enum": [
+      "ready",
+      "metadata_only",
+      "queued",
+      "stale",
+      "failed"
+     ],
+     "type": "string"
+    },
+    "CountKind": {
+     "description": "Scope of a returned count; candidate windows are not source-wide totals.",
+     "oneOf": [
+      {
+       "enum": [
+        "exact",
+        "unknown",
+        "candidate_window"
+       ],
+       "type": "string"
+      },
+      {
+       "const": "estimate",
+       "description": "A total reported by an upstream source but not yet proven by fetching\neverything. Merges, self-loops and unresolved rows can make the final\nexact count smaller.",
+       "type": "string"
+      }
+     ]
+    },
+    "HitTruncation": {
+     "properties": {
+      "authors": {
+       "description": "True if author count or any author string was shortened.",
+       "type": "boolean"
+      },
+      "title": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "title",
+      "authors"
+     ],
+     "type": "object"
+    },
+    "MatchInfo": {
+     "properties": {
+      "kind": {
+       "$ref": "#/$defs/MatchKind"
+      },
+      "score": {
+       "format": "float",
+       "type": [
+        "number",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "kind"
+     ],
+     "type": "object"
+    },
+    "MatchKind": {
+     "description": "Why a hit matched the query (agent-facing ranking signal).",
+     "enum": [
+      "exact_id",
+      "exact_title",
+      "phrase",
+      "tokens",
+      "weak"
+     ],
+     "type": "string"
+    },
+    "PaperHit": {
+     "properties": {
+      "abstract": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "access": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/AccessInfo"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "arxiv_id": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "authors": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "cache": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/CachedPaperSummary"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "citation_count": {
+       "format": "uint32",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      },
+      "doi": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "hit_id": {
+       "description": "Stable agent-facing id (`arxiv:\u2026`, `doi:\u2026`, `pmid:\u2026`, `paperseed:\u2026`, \u2026).",
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "ids": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/PaperIds"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "isbn": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "match": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/MatchInfo"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "next": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "oa_pdf_url": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "pdf_url": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "pmid": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "relevance_score": {
+       "description": "Optional BM25F relevance score for cache hits. Advisory \u2014 used to\nbreak ties in downstream ranking when other signals are equal. `None`\nfor external hits (no comparable score available).",
+       "format": "float",
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "source": {
+       "$ref": "#/$defs/PaperSource"
+      },
+      "title": {
+       "type": "string"
+      },
+      "truncation": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/HitTruncation"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "url": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "venue": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "work_type": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/WorkType"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "year": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "source",
+      "title"
+     ],
+     "type": "object"
+    },
+    "PaperIds": {
+     "properties": {
+      "arxiv": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "doi": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "isbn": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "openlibrary_id": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "paper_id": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "pmid": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "research_hash": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "zotero_key": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     },
+     "type": "object"
+    },
+    "PaperSource": {
+     "oneOf": [
+      {
+       "enum": [
+        "arxiv",
+        "paperseed",
+        "hugging_face",
+        "semantic_scholar",
+        "crossref",
+        "europe_pmc",
+        "dblp",
+        "core",
+        "ads",
+        "pubmed",
+        "openlibrary"
+       ],
+       "type": "string"
+      },
+      {
+       "const": "research",
+       "description": "Documents from the user's YAMS-indexed research workspace.",
+       "type": "string"
+      },
+      {
+       "const": "openalex",
+       "description": "Canonical wire name: `openalex` (aliases: `open_alex`, `oa`).",
+       "type": "string"
+      },
+      {
+       "const": "openreview",
+       "description": "Canonical wire name: `openreview` (aliases: `open_review`, `or`).",
+       "type": "string"
+      },
+      {
+       "const": "scholarapi",
+       "description": "Canonical wire name: `scholarapi` (aliases: `scholar_api`, `scholar`, \u2026).",
+       "type": "string"
+      }
+     ]
+    },
+    "SearchDetail": {
+     "description": "How much detail to return for paper search hits.",
+     "oneOf": [
+      {
+       "const": "compact",
+       "description": "Title, authors (capped), year, ids, match, access, next \u2014 no full abstract.",
+       "type": "string"
+      },
+      {
+       "const": "full",
+       "description": "Full hit fields including abstract (still respects abstract_max_chars when set).",
+       "type": "string"
+      }
+     ]
+    },
+    "SearchDiagnostics": {
+     "properties": {
+      "sources_failed": {
+       "items": {
+        "$ref": "#/$defs/SourceDiagnostic"
+       },
+       "type": "array"
+      },
+      "sources_ok": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "sources_skipped": {
+       "items": {
+        "$ref": "#/$defs/SourceDiagnostic"
+       },
+       "type": "array"
+      }
+     },
+     "type": "object"
+    },
+    "SourceDiagnostic": {
+     "properties": {
+      "reason": {
+       "type": "string"
+      },
+      "source": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "source",
+      "reason"
+     ],
+     "type": "object"
+    },
+    "WorkType": {
+     "description": "The high-level category of an academic or technical work.",
+     "enum": [
+      "paper",
+      "book",
+      "chapter"
+     ],
+     "type": "string"
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "count_kind": {
+     "$ref": "#/$defs/CountKind"
+    },
+    "detail": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/SearchDetail"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "diagnostics": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/SearchDiagnostics"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "has_more": {
+     "type": "boolean"
+    },
+    "hits": {
+     "items": {
+      "$ref": "#/$defs/PaperHit"
+     },
+     "type": "array"
+    },
+    "limit": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "next_offset": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "offset": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "query": {
+     "type": "string"
+    },
+    "total_count": {
+     "description": "Count of the merged bounded candidate set, not a source-wide total.",
+     "format": "uint32",
+     "minimum": 0,
+     "type": "integer"
+    }
+   },
+   "required": [
+    "query",
+    "total_count",
+    "count_kind",
+    "offset",
+    "limit",
+    "has_more",
+    "hits"
+   ],
+   "title": "SearchPapersResult",
+   "type": "object"
+  }
+ },
+ "update_collection": {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": true,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Update a Zotero collection when backend write support is available",
+  "inputSchema": {
+   "$defs": {
+    "CollectionUpdateRequest": {
+     "properties": {
+      "clear_parent": {
+       "default": false,
+       "description": "When true, clears parent_collection. Defaults to false when omitted.",
+       "type": "boolean"
+      },
+      "key": {
+       "type": "string"
+      },
+      "name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "parent_collection": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "version": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "key"
+     ],
+     "type": "object"
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "collection": {
+     "$ref": "#/$defs/CollectionUpdateRequest",
+     "description": "Collection payload to update"
+    }
+   },
+   "required": [
+    "collection"
+   ],
+   "type": "object"
+  },
+  "outputSchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "item_count": {
+     "format": "uint32",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "key": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    },
+    "parent_collection": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "version": {
+     "format": "uint64",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "key",
+    "name"
+   ],
+   "title": "CollectionSummary",
+   "type": "object"
+  }
+ },
+ "update_item": {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": true,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Update a Zotero item when backend write support is available",
+  "inputSchema": {
+   "$defs": {
+    "CreatorInput": {
+     "properties": {
+      "creator_type": {
+       "type": "string"
+      },
+      "first_name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "last_name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "creator_type"
+     ],
+     "type": "object"
+    },
+    "ItemUpdateRequest": {
+     "properties": {
+      "abstract_note": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "clear_parent": {
+       "default": false,
+       "description": "When true, clears parent_item. Defaults to false when omitted (agent-friendly).",
+       "type": "boolean"
+      },
+      "collections": {
+       "items": {
+        "type": "string"
+       },
+       "type": [
+        "array",
+        "null"
+       ]
+      },
+      "creators": {
+       "items": {
+        "$ref": "#/$defs/CreatorInput"
+       },
+       "type": [
+        "array",
+        "null"
+       ]
+      },
+      "date": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "doi": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "extra": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "isbn": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "item_type": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "key": {
+       "type": "string"
+      },
+      "parent_item": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "tags": {
+       "items": {
+        "$ref": "#/$defs/TagInput"
+       },
+       "type": [
+        "array",
+        "null"
+       ]
+      },
+      "title": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "url": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "version": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "key"
+     ],
+     "type": "object"
+    },
+    "TagInput": {
+     "properties": {
+      "tag": {
+       "type": "string"
+      },
+      "type": {
+       "format": "uint8",
+       "maximum": 255,
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "tag"
+     ],
+     "type": "object"
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "item": {
+     "$ref": "#/$defs/ItemUpdateRequest",
+     "description": "Item payload to update"
+    }
+   },
+   "required": [
+    "item"
+   ],
+   "type": "object"
+  },
+  "outputSchema": {
+   "$defs": {
+    "AttachmentSummary": {
+     "properties": {
+      "content_type": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "key": {
+       "type": "string"
+      },
+      "path": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "title": {
+       "type": "string"
+      },
+      "version": {
+       "format": "uint64",
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "key",
+      "title"
+     ],
+     "type": "object"
+    },
+    "CreatorInput": {
+     "properties": {
+      "creator_type": {
+       "type": "string"
+      },
+      "first_name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "last_name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "creator_type"
+     ],
+     "type": "object"
+    },
+    "TagInput": {
+     "properties": {
+      "tag": {
+       "type": "string"
+      },
+      "type": {
+       "format": "uint8",
+       "maximum": 255,
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "tag"
+     ],
+     "type": "object"
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "abstract_note": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "attachments": {
+     "items": {
+      "$ref": "#/$defs/AttachmentSummary"
+     },
+     "type": "array"
+    },
+    "collections": {
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "creator_details": {
+     "items": {
+      "$ref": "#/$defs/CreatorInput"
+     },
+     "type": "array"
+    },
+    "creators": {
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "date": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "doi": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "extra": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "isbn": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "item_type": {
+     "type": "string"
+    },
+    "key": {
+     "type": "string"
+    },
+    "parent_item": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "tags": {
+     "items": {
+      "$ref": "#/$defs/TagInput"
+     },
+     "type": "array"
+    },
+    "title": {
+     "type": "string"
+    },
+    "url": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "venue": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "version": {
+     "format": "uint64",
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "year": {
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "key",
+    "item_type",
+    "title",
+    "creators",
+    "tags",
+    "collections",
+    "attachments"
+   ],
+   "title": "ItemDetail",
+   "type": "object"
+  }
+ },
+ "validate_item": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": true,
+   "readOnlyHint": true
+  },
+  "description": "Validate a Zotero item payload before attempting a write. Set online=true to also cross-check DOI metadata against Crossref.",
+  "inputSchema": {
+   "$defs": {
+    "CreatorInput": {
+     "properties": {
+      "creator_type": {
+       "type": "string"
+      },
+      "first_name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "last_name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "creator_type"
+     ],
+     "type": "object"
+    },
+    "ItemWriteRequest": {
+     "properties": {
+      "abstract_note": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "collections": {
+       "default": [],
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "creators": {
+       "default": [],
+       "items": {
+        "$ref": "#/$defs/CreatorInput"
+       },
+       "type": "array"
+      },
+      "date": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "doi": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "extra": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "isbn": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "item_type": {
+       "type": "string"
+      },
+      "parent_item": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "tags": {
+       "default": [],
+       "items": {
+        "$ref": "#/$defs/TagInput"
+       },
+       "type": "array"
+      },
+      "title": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "url": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "item_type"
+     ],
+     "type": "object"
+    },
+    "TagInput": {
+     "properties": {
+      "tag": {
+       "type": "string"
+      },
+      "type": {
+       "format": "uint8",
+       "maximum": 255,
+       "minimum": 0,
+       "type": [
+        "integer",
+        "null"
+       ]
+      }
+     },
+     "required": [
+      "tag"
+     ],
+     "type": "object"
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "item": {
+     "$ref": "#/$defs/ItemWriteRequest",
+     "description": "Item payload to validate"
+    },
+    "online": {
+     "description": "If true, also validate DOI against Crossref (slower, requires network)",
+     "type": [
+      "boolean",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "item"
+   ],
+   "type": "object"
+  },
+  "outputSchema": {
+   "$defs": {
+    "ValidationIssue": {
+     "properties": {
+      "field": {
+       "type": "string"
+      },
+      "level": {
+       "$ref": "#/$defs/ValidationIssueLevel"
+      },
+      "message": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "level",
+      "field",
+      "message"
+     ],
+     "type": "object"
+    },
+    "ValidationIssueLevel": {
+     "enum": [
+      "Error",
+      "Warning"
+     ],
+     "type": "string"
+    }
+   },
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "properties": {
+    "issues": {
+     "items": {
+      "$ref": "#/$defs/ValidationIssue"
+     },
+     "type": "array"
+    },
+    "valid": {
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "valid",
+    "issues"
+   ],
+   "title": "ValidationReport",
+   "type": "object"
+  }
+ }
+}

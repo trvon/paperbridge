@@ -1,0 +1,7 @@
+# Clang and its own C++ library, which has std::expected on old systems too.
+[settings]
+compiler=clang
+compiler.version=20
+compiler.libcxx=libc++
+compiler.cppstd=23
+build_type=Release

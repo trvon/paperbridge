@@ -1,0 +1,5 @@
+#pragma once
+
+namespace paperbridge {
+inline constexpr char kSkill[] = R"pbGuide(@GUIDE@)pbGuide";
+} // namespace paperbridge

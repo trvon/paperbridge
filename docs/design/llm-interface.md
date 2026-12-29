@@ -101,6 +101,7 @@ Rules:
   "title": "Attention Is All You Need",
   "authors": ["Ashish Vaswani", "Noam Shazeer"],
   "year": "2017",
+  "venue": "Neural Information Processing Systems",
   "ids": {
     "doi": "10.48550/arXiv.1706.03762",
     "arxiv": "1706.03762"
@@ -118,7 +119,10 @@ Rules:
 }
 ```
 
-`detail=full` may add abstract (capped unless unlimited), venue, citation_count,
+`venue` is present when known. One over 120 characters is cut and ends in `…`;
+`detail=full` has all of it. Stored and external hits have the same fields.
+
+`detail=full` may add abstract (capped unless unlimited), citation_count,
 urls, `oa_pdf_url`, `relevance_score`, `cache` object, `work_type`, `isbn`, etc.
 
 ### `hit_id` rules

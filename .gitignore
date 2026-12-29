@@ -1,6 +1,9 @@
 /target
+/compile_commands.json
+/.room/
 .artifacts
 **/*.rs.bk
+__pycache__/
 
 # Local AI agent harness state
 /.pi/
@@ -8,3 +11,8 @@
 /.agents/
 /.agent/
 /.codex/
+
+# Meson downloads the source that subprojects/*.wrap pins
+/subprojects/*/
+!/subprojects/packagefiles/
+/subprojects/.wraplock
