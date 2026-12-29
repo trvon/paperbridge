@@ -1,5 +1,6 @@
 #include <paperbridge/app/grimmory.hpp>
 #include <paperbridge/app/platform.hpp>
+#include <paperbridge/app/providers.hpp>
 
 #include <nlohmann/json.hpp>
 #include <blake3.h>
@@ -8,11 +9,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <charconv>
 #include <cstdlib>
 #include <fstream>
 #include <memory>
 #include <string_view>
+#include <unordered_map>
 #include <variant>
 
 namespace paperbridge {
@@ -83,6 +86,10 @@ struct Acquisition {
 
 Outcome<Response> fetch(const GrimmoryPolicy& policy,
                         const std::variant<SearchRequest, Acquisition>& operation) {
+    if (offlineMode()) {
+        return std::unexpected(
+            Failure{"provider_disabled", "Grimmory network requests are disabled in offline mode."});
+    }
     const char* user = std::getenv("PAPERBRIDGE_GRIMMORY_USERNAME");
     const char* password = std::getenv("PAPERBRIDGE_GRIMMORY_PASSWORD");
     if (policy.root.empty() || !user || !*user || !password || !*password ||
@@ -187,7 +194,8 @@ Outcome<Response> fetch(const GrimmoryPolicy& policy,
 }
 
 Outcome<CatalogPage> parseCatalog(const std::string& body, const std::string& root,
-                                  const char* user, const SearchRequest& request) {
+                                  const char* user, const SearchRequest& request,
+                                  std::unordered_map<std::string, std::string>* isbns = nullptr) {
     pugi::xml_document doc;
     if (!doc.load_buffer(body.data(), body.size(), pugi::parse_default, pugi::encoding_utf8)) {
         return std::unexpected(kFeedError);
@@ -215,17 +223,24 @@ Outcome<CatalogPage> parseCatalog(const std::string& body, const std::string& ro
         if (id.starts_with(prefix) && validBookId(id.substr(prefix.size()))) {
             book.providerId = id.substr(prefix.size());
         }
+        std::string isbn;
         for (auto identifier : entry.children("dc:identifier")) {
             const auto ns =
                 identifier.attribute("xmlns:dc")
                     .as_string(
                         entry.attribute("xmlns:dc").as_string(feed.attribute("xmlns:dc").value()));
             if (std::string_view(ns) == "http://purl.org/dc/elements/1.1/") {
-                book.doi = normalizedDoi(identifier.child_value());
-                if (!book.doi.empty())
+                const char* raw = identifier.child_value();
+                if (book.doi.empty())
+                    book.doi = normalizedDoi(raw);
+                if (isbn.empty())
+                    isbn = canonicalIsbn(raw);
+                if (!book.doi.empty() && !isbn.empty())
                     break;
             }
         }
+        if (isbns && !isbn.empty())
+            (*isbns)[book.hitId] = std::move(isbn);
         for (auto author : entry.children("author")) {
             std::string_view name = author.child_value("name");
             if (!name.empty() && name.size() <= 512) {
@@ -242,11 +257,121 @@ Outcome<CatalogPage> parseCatalog(const std::string& body, const std::string& ro
     return page;
 }
 
-bool saveSnapshot(const fs::path& directory, const CatalogBook& book) {
-    const auto data =
-        Json{{"hit_id", book.hitId}, {"title", book.title}, {"authors", book.authors}}.dump();
+bool saveSnapshot(const fs::path& directory, const CatalogBook& book, std::string_view isbn = {}) {
+    Json obj{{"hit_id", book.hitId}, {"title", book.title}, {"authors", book.authors}};
+    if (!book.providerId.empty())
+        obj["provider_id"] = book.providerId;
+    if (!book.doi.empty())
+        obj["doi"] = book.doi;
+    if (!isbn.empty())
+        obj["isbn"] = isbn;
+    const auto data = obj.dump();
     return platform::StagedFile(directory, ".book-", data)
         .replace(directory / (book.hitId.substr(kPrefix.size()) + ".json"));
+}
+
+std::string toLowerAscii(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (unsigned char c : text)
+        out += static_cast<char>(std::tolower(c));
+    return out;
+}
+
+std::vector<std::string> queryWords(std::string_view query) {
+    std::vector<std::string> words;
+    std::size_t pos = 0;
+    while (pos < query.size()) {
+        const auto start = query.find_first_not_of(" \t\r\n", pos);
+        if (start == query.npos)
+            break;
+        const auto end = query.find_first_of(" \t\r\n", start);
+        words.push_back(toLowerAscii(query.substr(start, end == query.npos ? end : end - start)));
+        pos = end == query.npos ? query.size() : end;
+    }
+    return words;
+}
+
+Outcome<std::optional<CatalogPage>> searchSnapshots(const fs::path& directory,
+                                                    const SearchRequest& request) {
+    std::error_code error;
+    if (directory.empty() || !fs::is_directory(fs::symlink_status(directory, error)) || error)
+        return std::optional<CatalogPage>{};
+    const auto words = queryWords(request.query);
+    if (words.empty())
+        return std::optional<CatalogPage>{};
+    std::vector<CatalogBook> matches;
+    bool sawSnapshot = false;
+    for (const auto& entry : fs::directory_iterator(directory, error)) {
+        if (request.stop.stop_requested())
+            return std::unexpected(kCancelled);
+        if (request.expired())
+            return std::unexpected(kTimeout);
+        std::error_code entryError;
+        const auto status = fs::symlink_status(entry.path(), entryError);
+        if (entryError || !fs::is_regular_file(status) || entry.path().extension() != ".json")
+            continue;
+        const auto stem = entry.path().stem().string();
+        if (stem.size() != 64 || stem.find_first_not_of("0123456789abcdef") != stem.npos)
+            continue;
+        if (fs::file_size(entry.path(), entryError) > 65536 || entryError)
+            continue;
+        std::ifstream stream(entry.path());
+        const auto data = Json::parse(stream, nullptr, false);
+        if (!data.is_object() || !data.contains("hit_id") || !data.at("hit_id").is_string() ||
+            !data.contains("title") || !data.at("title").is_string() ||
+            !data.contains("authors") || !data.at("authors").is_array() ||
+            !std::ranges::all_of(data.at("authors"), &Json::is_string))
+            continue;
+        const auto hitId = data.at("hit_id").get<std::string>();
+        const auto title = data.at("title").get<std::string>();
+        if (hitId != std::string(kPrefix) + stem || title.empty() || title.size() > 4096)
+            continue;
+        std::vector<std::string> authors;
+        for (const auto& a : data.at("authors")) {
+            const auto& name = a.get_ref<const std::string&>();
+            if (!name.empty() && name.size() <= 512 && authors.size() < 10)
+                authors.push_back(name);
+        }
+        sawSnapshot = true;
+        CatalogBook book{hitId, title, std::move(authors)};
+        if (const auto it = data.find("provider_id");
+            it != data.end() && it->is_string() && validBookId(it->get_ref<const std::string&>()))
+            book.providerId = it->get<std::string>();
+        if (const auto it = data.find("doi"); it != data.end() && it->is_string())
+            book.doi = it->get<std::string>();
+        std::string isbn;
+        if (const auto it = data.find("isbn"); it != data.end() && it->is_string())
+            isbn = it->get<std::string>();
+        std::string haystack = toLowerAscii(book.title);
+        for (const auto& author : book.authors) {
+            haystack += '\n';
+            haystack += toLowerAscii(author);
+        }
+        if (!book.doi.empty()) {
+            haystack += '\n';
+            haystack += toLowerAscii(book.doi);
+        }
+        if (!isbn.empty()) {
+            haystack += '\n';
+            haystack += toLowerAscii(isbn);
+        }
+        if (std::ranges::all_of(words,
+                                [&](const std::string& word) { return haystack.contains(word); }))
+            matches.push_back(std::move(book));
+    }
+    if (!sawSnapshot)
+        return std::optional<CatalogPage>{};
+    std::ranges::sort(matches, [](const CatalogBook& a, const CatalogBook& b) {
+        return std::tie(a.title, a.hitId) < std::tie(b.title, b.hitId);
+    });
+    CatalogPage page;
+    const auto begin = std::min(request.offset, matches.size());
+    const auto end = std::min(begin + request.limit, matches.size());
+    page.books.assign(std::make_move_iterator(matches.begin() + static_cast<std::ptrdiff_t>(begin)),
+                      std::make_move_iterator(matches.begin() + static_cast<std::ptrdiff_t>(end)));
+    page.hasMore = end < matches.size();
+    return std::optional<CatalogPage>{std::move(page)};
 }
 } // namespace
 
@@ -293,9 +418,18 @@ Outcome<CatalogPage> searchGrimmory(const GrimmoryPolicy& policy, const SearchRe
     }
     auto body = fetch(policy, request);
     if (!body) {
+        const std::string_view code = body.error().code;
+        if (code == "source_unavailable" || code == "timeout" || code == "provider_disabled") {
+            auto cached = searchSnapshots(policy.snapshots, request);
+            if (!cached)
+                return std::unexpected(cached.error());
+            if (*cached)
+                return std::move(**cached);
+        }
         return std::unexpected(body.error());
     }
-    auto page = parseCatalog(body->data, policy.root, body->username.c_str(), request);
+    std::unordered_map<std::string, std::string> isbns;
+    auto page = parseCatalog(body->data, policy.root, body->username.c_str(), request, &isbns);
     if (request.expired())
         return std::unexpected(kTimeout);
     if (!page || policy.snapshots.empty() || page->books.empty()) {
@@ -307,7 +441,9 @@ Outcome<CatalogPage> searchGrimmory(const GrimmoryPolicy& policy, const SearchRe
         return std::unexpected(kSnapshotError);
     }
     for (const auto& book : page->books) {
-        if (!saveSnapshot(policy.snapshots, book)) {
+        const auto it = isbns.find(book.hitId);
+        const std::string_view isbn = it == isbns.end() ? std::string_view{} : it->second;
+        if (!saveSnapshot(policy.snapshots, book, isbn)) {
             return std::unexpected(kSnapshotError);
         }
     }
@@ -337,7 +473,12 @@ Outcome<CatalogBook> openGrimmory(const GrimmoryPolicy& policy, const std::strin
         !std::ranges::all_of(data.at("authors"), &Json::is_string)) {
         return std::unexpected(kSnapshotError);
     }
-    return CatalogBook{hitId, data.at("title").get<std::string>(),
-                       data.at("authors").get<std::vector<std::string>>()};
+    CatalogBook book{hitId, data.at("title").get<std::string>(),
+                     data.at("authors").get<std::vector<std::string>>()};
+    if (const auto it = data.find("provider_id"); it != data.end() && it->is_string())
+        book.providerId = it->get<std::string>();
+    if (const auto it = data.find("doi"); it != data.end() && it->is_string())
+        book.doi = it->get<std::string>();
+    return book;
 }
 } // namespace paperbridge

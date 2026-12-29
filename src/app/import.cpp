@@ -476,6 +476,11 @@ Outcome<Json> removePaper(const fs::path& directory, const std::string& id) try 
     if (auto published = publishManifest(root, manifest->dump(2) + '\n'); !published)
         return std::unexpected(published.error());
     removeFiles(merged.unused);
+    if (paper.contains("file") && paper.at("file").is_object()) {
+        if (const auto hash = paper.at("file").find("hash");
+            hash != paper.at("file").end() && hash->is_string())
+            static_cast<void>(removeFromIndex(root, hash->get_ref<const std::string&>()));
+    }
     std::error_code ignored;
     if (const auto share = sharePath(root, id); share)
         fs::remove(*share, ignored);

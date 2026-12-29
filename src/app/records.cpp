@@ -2,6 +2,8 @@
 #include <paperbridge/app/corpus.hpp>
 #include <paperbridge/app/discovery.hpp>
 #include <paperbridge/app/identity.hpp>
+#include <paperbridge/app/import.hpp>
+#include <paperbridge/app/platform.hpp>
 #include <paperbridge/app/providers.hpp>
 #include <paperbridge/app/records.hpp>
 #include <paperbridge/app/research.hpp>
@@ -9,7 +11,9 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <span>
+#include <unordered_set>
 #include <utf8proc.h>
 #include <vector>
 
@@ -372,5 +376,385 @@ Outcome<Json> quotes(std::string_view source, const QuoteRequest& request) {
     if (request.page)
         result["page_filter"] = *request.page;
     return result;
+}
+
+namespace {
+bool isValidHash(std::string_view hash) {
+    return hash.size() == 64 && hash.find_first_not_of("0123456789abcdef") == hash.npos;
+}
+
+std::string sanitizeSegment(std::string_view input, std::size_t maxChars) {
+    std::string cleaned;
+    cleaned.reserve(input.size());
+    bool prevSpace = true;
+    for (const char c : input) {
+        const auto uc = static_cast<unsigned char>(c);
+        const bool bad = uc < 0x20 || uc == 0x7f || std::string_view("\\/:*?\"<>|").contains(c);
+        if (bad || c == ' ') {
+            if (!prevSpace) {
+                cleaned += ' ';
+                prevSpace = true;
+            }
+        } else {
+            cleaned += c;
+            prevSpace = false;
+        }
+    }
+    while (!cleaned.empty() && (cleaned.back() == ' ' || cleaned.back() == '.'))
+        cleaned.pop_back();
+    while (!cleaned.empty() && (cleaned.front() == ' ' || cleaned.front() == '.'))
+        cleaned.erase(cleaned.begin());
+
+    // Truncate by UTF-8 codepoints so we never split a multibyte sequence.
+    std::size_t codepoints = 0;
+    std::size_t bytes = 0;
+    while (bytes < cleaned.size() && codepoints < maxChars) {
+        utf8proc_int32_t cp = 0;
+        const auto width =
+            utf8proc_iterate(reinterpret_cast<const utf8proc_uint8_t*>(cleaned.data() + bytes),
+                             static_cast<utf8proc_ssize_t>(cleaned.size() - bytes), &cp);
+        if (width <= 0) {
+            ++bytes;
+        } else {
+            bytes += static_cast<std::size_t>(width);
+        }
+        ++codepoints;
+    }
+    cleaned.resize(bytes);
+    while (!cleaned.empty() && (cleaned.back() == ' ' || cleaned.back() == '.'))
+        cleaned.pop_back();
+    return cleaned;
+}
+
+std::string authorShard(std::string_view author) {
+    if (!author.empty()) {
+        const auto uc = static_cast<unsigned char>(author.front());
+        if ((uc >= 'A' && uc <= 'Z') || (uc >= 'a' && uc <= 'z'))
+            return std::string(1, static_cast<char>(std::toupper(uc)));
+    }
+    return "0-9";
+}
+} // namespace
+
+Outcome<Json> verifyCorpus(const fs::path& root) try {
+    Json rows = Json::array();
+    std::size_t damaged = 0;
+    std::error_code existsEc;
+    if (fs::exists(root / "corpus.json", existsEc) && !existsEc) {
+        auto catalog = loadCatalog(root, &damaged);
+        if (!catalog)
+            return std::unexpected(catalog.error());
+        rows = **catalog;
+    }
+
+    std::size_t verified = 0;
+    Json missingFiles = Json::array();
+    Json corruptFiles = Json::array();
+    Json missingText = Json::array();
+    std::unordered_set<std::string> referencedFiles;
+    std::unordered_set<std::string> referencedText;
+
+    for (const auto& row : rows) {
+        const auto& paper = row.at("paper");
+        if (!paper.contains("file") || !paper.at("file").is_object())
+            continue;
+        const auto& file = paper.at("file");
+        const auto id = paper.at("metadata").at("id").get<std::string>();
+        const auto hash = file.value("hash", "");
+        if (!isValidHash(hash) || id.size() != 12 || !hash.starts_with(id)) {
+            corruptFiles.push_back(hash.empty() ? id : hash);
+            continue;
+        }
+        const auto shard = hash.substr(0, 2);
+        auto ext = fs::path(file.value("path", "")).extension().string();
+        if (ext.empty())
+            ext = ".pdf";
+        const auto filesDir = root / "files";
+        const auto filesShard = filesDir / shard;
+        const auto filePath = (filesShard / (hash + ext)).lexically_normal();
+        referencedFiles.insert(filePath.string());
+
+        std::error_code statEc;
+        const auto status = fs::symlink_status(filePath, statEc);
+        if (platform::isLink(filesDir) || platform::isLink(filesShard)) {
+            corruptFiles.push_back(filePath.string());
+        } else if (statEc || status.type() == fs::file_type::not_found) {
+            missingFiles.push_back(filePath.string());
+        } else if (!fs::is_regular_file(status)) {
+            corruptFiles.push_back(filePath.string());
+        } else {
+            auto bytes = loadFile(filePath);
+            if (!bytes || contentHash(*bytes) != hash)
+                corruptFiles.push_back(filePath.string());
+            else
+                ++verified;
+        }
+
+        if (hasText(row)) {
+            const auto textDir = root / "text";
+            const auto textShard = textDir / shard;
+            const auto textPath = (textShard / (hash + ".txt")).lexically_normal();
+            referencedText.insert(textPath.string());
+            std::error_code textEc;
+            const auto textStatus = fs::symlink_status(textPath, textEc);
+            if (platform::isLink(textDir) || platform::isLink(textShard) || textEc ||
+                !fs::is_regular_file(textStatus))
+                missingText.push_back(textPath.string());
+        }
+    }
+
+    std::vector<std::string> orphans;
+    auto scanOrphans = [&](const char* subdir, const std::unordered_set<std::string>& referenced) {
+        const auto base = root / subdir;
+        std::error_code dirEc;
+        const auto baseStatus = fs::symlink_status(base, dirEc);
+        if (dirEc || !fs::is_directory(baseStatus))
+            return;
+        std::error_code iterEc;
+        for (fs::recursive_directory_iterator it(
+                 base, fs::directory_options::skip_permission_denied, iterEc),
+             end;
+             !iterEc && it != end; it.increment(iterEc)) {
+            std::error_code entryEc;
+            const auto entryStatus = fs::symlink_status(it->path(), entryEc);
+            if (entryEc || !fs::is_regular_file(entryStatus))
+                continue;
+            const auto norm = it->path().lexically_normal().string();
+            if (!referenced.contains(norm))
+                orphans.push_back(norm);
+        }
+    };
+    scanOrphans("files", referencedFiles);
+    scanOrphans("text", referencedText);
+    std::ranges::sort(orphans);
+
+    Json orphanFiles = Json::array();
+    for (auto& p : orphans)
+        orphanFiles.push_back(std::move(p));
+
+    const bool ok = missingFiles.empty() && corruptFiles.empty() && damaged == 0;
+    Json result = {
+        {"corpus", root.string()},
+        {"papers", rows.size()},
+        {"verified", verified},
+        {"missing_files", std::move(missingFiles)},
+        {"corrupt_files", std::move(corruptFiles)},
+        {"missing_text", std::move(missingText)},
+        {"orphan_files", std::move(orphanFiles)},
+        {"ok", ok},
+    };
+    if (damaged > 0)
+        result["damaged_records"] = damaged;
+    return result;
+} catch (const Json::exception&) {
+    return std::unexpected(kInvalidCorpus);
+}
+
+Outcome<Json> exportGrimmoryTree(const fs::path& root, const fs::path& outDir, bool hardlink) try {
+    Json rows = Json::array();
+    std::error_code existsEc;
+    if (fs::exists(root / "corpus.json", existsEc) && !existsEc) {
+        auto catalog = loadCatalog(root);
+        if (!catalog)
+            return std::unexpected(catalog.error());
+        rows = **catalog;
+    }
+
+    if (platform::isLink(outDir))
+        return std::unexpected(
+            Failure{"export_failed", "Export output directory must not be a symbolic link."});
+    std::error_code mkEc;
+    fs::create_directories(outDir, mkEc);
+    if (mkEc || platform::isLink(outDir))
+        return std::unexpected(
+            Failure{"export_failed", "Could not create export output directory."});
+    const auto filesRoot = root / "files";
+    if (platform::isLink(filesRoot))
+        return std::unexpected(kInvalidCorpus);
+
+    std::size_t exportedCount = 0;
+    std::size_t skippedCount = 0;
+
+    for (const auto& row : rows) {
+        const auto& paper = row.at("paper");
+        const auto& metadata = paper.at("metadata");
+        const auto id = metadata.at("id").get<std::string>();
+        if (!paper.contains("file") || !paper.at("file").is_object()) {
+            ++skippedCount;
+            continue;
+        }
+        const auto& file = paper.at("file");
+        const auto hash = file.value("hash", "");
+        if (!isValidHash(hash)) {
+            ++skippedCount;
+            continue;
+        }
+        auto ext = fs::path(file.value("path", "")).extension().string();
+        std::string lowerExt = ext;
+        std::ranges::transform(lowerExt, lowerExt.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (lowerExt.empty())
+            lowerExt = ".pdf";
+        if (lowerExt != ".pdf") {
+            ++skippedCount;
+            continue;
+        }
+        const auto srcShard = filesRoot / hash.substr(0, 2);
+        const auto srcPath = srcShard / (hash + (ext.empty() ? ".pdf" : ext));
+        std::error_code srcEc;
+        if (platform::isLink(srcShard) || !fs::is_regular_file(fs::symlink_status(srcPath, srcEc)) ||
+            srcEc) {
+            ++skippedCount;
+            continue;
+        }
+
+        const auto authors = names(metadata);
+        auto author = sanitizeSegment(authors.empty() ? std::string_view("Unknown")
+                                                      : std::string_view(authors.front()),
+                                      36);
+        if (author.empty())
+            author = "Unknown";
+        auto title = sanitizeSegment(text(metadata, {"title"}), 72);
+        if (title.empty())
+            title = "Untitled";
+
+        const auto shardDir = outDir / authorShard(author);
+        if (platform::isLink(shardDir))
+            return std::unexpected(
+                Failure{"export_failed", "Shard directory must not be a symbolic link."});
+        std::error_code shardEc;
+        fs::create_directories(shardDir, shardEc);
+        if (shardEc || platform::isLink(shardDir))
+            return std::unexpected(
+                Failure{"export_failed", "Could not create shard directory for export."});
+
+        const auto dest = shardDir / (author + " - " + title + " [" + id + "].pdf");
+        std::error_code destEc;
+        if (fs::exists(fs::symlink_status(dest, destEc)) && !destEc) {
+            ++skippedCount;
+            continue;
+        }
+
+        bool copied = false;
+        if (hardlink) {
+            std::error_code linkEc;
+            fs::create_hard_link(srcPath, dest, linkEc);
+            if (!linkEc) {
+                copied = true;
+            } else if (linkEc == std::errc::cross_device_link ||
+                       linkEc == std::errc::operation_not_supported ||
+                       linkEc == std::errc::operation_not_permitted) {
+                std::error_code copyEc;
+                copied = fs::copy_file(srcPath, dest, fs::copy_options::skip_existing, copyEc) &&
+                         !copyEc;
+            }
+        } else {
+            std::error_code copyEc;
+            copied =
+                fs::copy_file(srcPath, dest, fs::copy_options::skip_existing, copyEc) && !copyEc;
+        }
+
+        if (copied)
+            ++exportedCount;
+        else
+            ++skippedCount;
+    }
+
+    return Json{
+        {"exported", exportedCount},
+        {"skipped", skippedCount},
+        {"out", outDir.string()},
+    };
+} catch (const Json::exception&) {
+    return std::unexpected(kInvalidCorpus);
+}
+
+Outcome<Json> mergeCorpus(const fs::path& dstRoot, const fs::path& srcRoot) try {
+    std::error_code canonEc;
+    const auto dstCanon = fs::weakly_canonical(dstRoot, canonEc);
+    const auto srcCanon = fs::weakly_canonical(srcRoot, canonEc);
+    if (!canonEc && dstCanon == srcCanon)
+        return std::unexpected(
+            Failure{"invalid_input", "Source and destination corpora must be different."});
+    std::error_code eqEc;
+    if (fs::equivalent(dstRoot, srcRoot, eqEc) && !eqEc)
+        return std::unexpected(
+            Failure{"invalid_input", "Source and destination corpora must be different."});
+    std::error_code existsEc;
+    if (!fs::exists(srcRoot / "corpus.json", existsEc) || existsEc)
+        return std::unexpected(
+            Failure{"not_found", "Source corpus has no corpus.json to merge."});
+    auto catalog = loadCatalog(srcRoot);
+    if (!catalog)
+        return std::unexpected(catalog.error());
+
+    std::unordered_set<std::string> existingHashes;
+    if (fs::exists(dstRoot / "corpus.json", existsEc) && !existsEc) {
+        if (auto dstCatalog = loadCatalog(dstRoot)) {
+            for (const auto& row : **dstCatalog) {
+                const auto& p = row.at("paper");
+                if (p.contains("file") && p.at("file").is_object()) {
+                    if (const auto h = p.at("file").value("hash", ""); !h.empty())
+                        existingHashes.insert(h);
+                }
+            }
+        }
+    }
+
+    std::size_t mergedCount = 0;
+    std::size_t skippedCount = 0;
+    std::size_t errorCount = 0;
+
+    for (const auto& row : **catalog) {
+        const auto& paper = row.at("paper");
+        const auto& metadata = paper.at("metadata");
+        const auto id = metadata.at("id").get<std::string>();
+        if (!paper.contains("file") || !paper.at("file").is_object()) {
+            ++skippedCount;
+            continue;
+        }
+        const auto& file = paper.at("file");
+        const auto hash = file.value("hash", "");
+        if (!isValidHash(hash) || existingHashes.contains(hash)) {
+            ++skippedCount;
+            continue;
+        }
+
+        auto pdfBytes = loadPdf(srcRoot, id, hash);
+        if (!pdfBytes) {
+            ++skippedCount;
+            continue;
+        }
+
+        ImportRequest request{};
+        request.bytes = std::move(*pdfBytes);
+        request.name = fs::path(file.value("path", "")).filename();
+        if (request.name.empty())
+            request.name = id + ".pdf";
+        request.metadata = nlohmann::ordered_json::object();
+        for (const auto& [k, v] : metadata.items()) {
+            if (k != "id")
+                request.metadata[k] = nlohmann::ordered_json::parse(v.dump());
+        }
+        request.fulltext = hasText(row);
+        request.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+
+        auto saved = importPaper(dstRoot, request);
+        if (!saved) {
+            ++errorCount;
+            continue;
+        }
+        static_cast<void>(indexStoredPaper(dstRoot, Json::parse(saved->paper.dump())));
+        ++mergedCount;
+    }
+
+    return Json{
+        {"merged", mergedCount},
+        {"skipped", skippedCount},
+        {"errors", errorCount},
+    };
+} catch (const Json::exception&) {
+    return std::unexpected(kInvalidCorpus);
 }
 } // namespace paperbridge

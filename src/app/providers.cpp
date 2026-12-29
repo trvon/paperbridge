@@ -1,10 +1,15 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include "transfer.hpp"
+#include <paperbridge/app/corpus.hpp>
+#include <paperbridge/app/platform.hpp>
 #include <paperbridge/app/policy.hpp>
 #include <paperbridge/app/providers.hpp>
 
@@ -208,15 +213,117 @@ std::chrono::seconds parseRetryAfter(CURL* handle) {
     return 30s;
 }
 
-Outcome<std::string> fetch(Provider source, const std::string& path, ProviderBudget budget,
-                           const std::string& post, std::string& credential, bool pdf = false) {
+struct CachedResponse {
+    std::int64_t cachedAt = 0;
+    std::string body;
+};
+
+std::int64_t unixNowSeconds() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+std::int64_t cacheTtlSeconds(Provider source, std::string_view path) {
+    if (source == Provider::Unpaywall)
+        return 7 * 86400;
+    if ((source == Provider::Crossref || source == Provider::OpenAlex) &&
+        path.starts_with("/works/"))
+        return 7 * 86400;
+    return 3600;
+}
+
+std::filesystem::path responseCachePath(std::string_view providerName, std::string_view path) {
+    const auto base = platform::dataBase();
+    if (base.empty())
+        return {};
+    const auto key = contentHash(std::string(providerName) + "\n" + std::string(path));
+    if (key.size() < 2)
+        return {};
+    return base / "paperbridge/cache" / key.substr(0, 2) / (key + ".json");
+}
+
+bool safeCacheDirs(const std::filesystem::path& file) {
+    const auto shard = file.parent_path();
+    const auto cacheRoot = shard.parent_path();
+    const auto appRoot = cacheRoot.parent_path();
+    return !platform::isLink(appRoot) && !platform::isLink(cacheRoot) && !platform::isLink(shard);
+}
+
+std::optional<CachedResponse> readResponseCache(const std::filesystem::path& file) {
+    namespace fs = std::filesystem;
+    if (!safeCacheDirs(file))
+        return std::nullopt;
+    std::error_code ec;
+    const auto status = fs::symlink_status(file, ec);
+    if (ec || !fs::is_regular_file(status))
+        return std::nullopt;
+    const auto size = fs::file_size(file, ec);
+    if (ec || size == 0 || size > 8uz * 1024 * 1024)
+        return std::nullopt;
+    std::ifstream stream(file, std::ios::binary);
+    if (!stream)
+        return std::nullopt;
+    const auto parsed = nlohmann::json::parse(stream, nullptr, false);
+    if (!parsed.is_object() || !parsed.contains("cached_at") || !parsed.contains("body") ||
+        !parsed.at("cached_at").is_number_integer() || !parsed.at("body").is_string())
+        return std::nullopt;
+    if (parsed.at("cached_at").is_number_unsigned() &&
+        parsed.at("cached_at").get<std::uint64_t>() >
+            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+        return std::nullopt;
+    const auto ts = parsed.at("cached_at").get<std::int64_t>();
+    if (ts <= 0)
+        return std::nullopt;
+    return CachedResponse{ts, parsed.at("body").get<std::string>()};
+}
+
+void writeResponseCache(const std::filesystem::path& file, std::string_view body) {
+    namespace fs = std::filesystem;
+    if (file.empty() || body.empty() || body.size() > 4uz * 1024 * 1024)
+        return;
+    try {
+        std::error_code ec;
+        const auto dir = file.parent_path();
+        if (!safeCacheDirs(file))
+            return;
+        fs::create_directories(dir, ec);
+        if (ec || !safeCacheDirs(file))
+            return;
+        const auto payload = nlohmann::json{{"cached_at", unixNowSeconds()}, {"body", body}}.dump();
+        static_cast<void>(platform::StagedFile(dir, ".cache-", payload).replace(file));
+        // Opportunistic per-shard cap (max 16 entries per shard -> <= 4096 files total)
+        std::vector<std::pair<fs::file_time_type, fs::path>> entries;
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+            if (ec)
+                break;
+            std::error_code itemEc;
+            if (!fs::is_regular_file(fs::symlink_status(entry.path(), itemEc)) || itemEc)
+                continue;
+            const auto mtime = fs::last_write_time(entry.path(), itemEc);
+            if (!itemEc)
+                entries.emplace_back(mtime, entry.path());
+        }
+        if (entries.size() > 16) {
+            std::ranges::sort(entries);
+            for (std::size_t i = 0; i + 16 < entries.size(); ++i)
+                fs::remove(entries[i].second, ec);
+        }
+    } catch (...) {
+    }
+}
+
+bool isStaleFallbackError(std::string_view code) {
+    return code == "provider_disabled" || code == "provider_unavailable" || code == "timeout" ||
+           code == "provider_circuit_open" || code == "rate_limited" || code == "bot_challenge" ||
+           code == "html_interstitial";
+}
+
+Outcome<std::string> fetchNetwork(Provider source, const std::string& path, ProviderBudget budget,
+                                  const std::string& post, std::string& credential, bool pdf) {
     auto base = origin(source);
     if (!base)
         return std::unexpected(base.error());
-    if (!path.starts_with('/') || path.contains('\0'))
-        return std::unexpected(invalid);
-    if (budget.stop.stop_requested())
-        return std::unexpected(kCancelled);
     const auto& entry = adapter(source);
     std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(nullptr,
                                                                         curl_slist_free_all);
@@ -326,6 +433,41 @@ Outcome<std::string> fetch(Provider source, const std::string& path, ProviderBud
             return std::unexpected(Failure{"invalid_response", "Expected an arXiv PDF."});
     }
     return std::move(response.body);
+}
+
+Outcome<std::string> fetch(Provider source, const std::string& path, ProviderBudget budget,
+                           const std::string& post, std::string& credential, bool pdf = false) {
+    if (!path.starts_with('/') || path.contains('\0'))
+        return std::unexpected(invalid);
+    if (budget.stop.stop_requested())
+        return std::unexpected(kCancelled);
+    const bool useCache = post.empty() && !pdf &&
+                          std::getenv("PAPERBRIDGE_PROVIDER_FIXTURE_PORT") == nullptr &&
+                          (permitted(Permission::Providers) || offlineMode());
+    std::filesystem::path cachePath;
+    std::optional<std::string> staleBody;
+    if (useCache) {
+        cachePath = responseCachePath(adapter(source).name, path);
+        if (!cachePath.empty()) {
+            if (auto cached = readResponseCache(cachePath)) {
+                const auto now = unixNowSeconds();
+                if (now >= cached->cachedAt &&
+                    now - cached->cachedAt <= cacheTtlSeconds(source, path))
+                    return std::move(cached->body);
+                staleBody = std::move(cached->body);
+            }
+        }
+    }
+    auto result = fetchNetwork(source, path, budget, post, credential, pdf);
+    if (result) {
+        const bool leaksCredential = !credential.empty() && result->contains(credential);
+        if (useCache && !cachePath.empty() && !result->empty() && !leaksCredential)
+            writeResponseCache(cachePath, *result);
+        return result;
+    }
+    if (staleBody && isStaleFallbackError(result.error().code))
+        return std::move(*staleBody);
+    return result;
 }
 
 } // namespace

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <memory>
 #include <string_view>
@@ -234,19 +235,22 @@ std::expected<SearchPage, SearchError> searchCache(const SearchRequest& request,
         } else {
             auto matches = std::ranges::count_if(
                 tokens, [&](const auto& token) { return padded.contains(token); });
+            const double bodyScore =
+                std::isfinite(paper.bodyScore) ? std::clamp(paper.bodyScore, 0.0, 0.78) : 0.0;
             if (matches) {
                 kind = "tokens";
                 score = 0.8 * static_cast<double>(matches) / tokens.size();
             } else if (paper.bodyMatch) {
                 kind = "fulltext";
-                score = 0; // One word: after every title.
+                score = bodyScore; // Single-term body match: below every title match, BM25-ranked.
             } else {
                 continue;
             }
-            // A phrase inside a paper says more than a title with some of its words.
+            // A body match for a multi-term query beats a partial title match while preserving
+            // BM25 ordering strictly below full-title token matches (0.8).
             if (paper.bodyMatch && tokens.size() > 1 &&
                 static_cast<std::size_t>(matches) < tokens.size())
-                score = 0.79;
+                score = 0.79 + 0.009 * bodyScore;
         }
         candidates.push_back({{std::move(paper), std::move(kind), score}, title.size()});
     }

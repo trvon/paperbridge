@@ -5,10 +5,14 @@
 #include <blake3.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <fstream>
 #include <memory>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace paperbridge {
 namespace fs = std::filesystem;
@@ -128,7 +132,7 @@ Statement prepare(sqlite3* db, const char* sql) {
     return Statement(stmt, sqlite3_finalize);
 }
 
-bool bindText(sqlite3_stmt* stmt, const std::string& value) {
+bool bindText(sqlite3_stmt* stmt, std::string_view value) {
     return sqlite3_bind_text64(stmt, 1, value.data(), value.size(), SQLITE_TRANSIENT,
                                SQLITE_UTF8) == SQLITE_OK;
 }
@@ -136,6 +140,101 @@ bool bindText(sqlite3_stmt* stmt, const std::string& value) {
 bool insertRow(sqlite3_stmt* stmt, const std::string& value, sqlite3_int64 row) {
     return sqlite3_reset(stmt) == SQLITE_OK && bindText(stmt, value) &&
            sqlite3_bind_int64(stmt, 2, row) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_DONE;
+}
+
+std::string quoteFtsPhrase(std::string_view text) {
+    std::string out;
+    out.reserve(text.size() + 2);
+    out += '"';
+    for (char c : text) {
+        if (c == '"') {
+            out += '"';
+        }
+        out += c;
+    }
+    out += '"';
+    return out;
+}
+
+std::string buildFtsQuery(std::string_view query) {
+    auto isAsciiSpace = [](char c) {
+        return std::isspace(static_cast<unsigned char>(c)) != 0;
+    };
+    while (!query.empty() && isAsciiSpace(query.front())) {
+        query.remove_prefix(1);
+    }
+    while (!query.empty() && isAsciiSpace(query.back())) {
+        query.remove_suffix(1);
+    }
+    if (query.empty()) {
+        return {};
+    }
+    // Preserve explicit exact-phrase queries wrapped in a single pair of double quotes.
+    if (query.size() >= 2 && query.front() == '"' && query.back() == '"') {
+        auto inner = query.substr(1, query.size() - 2);
+        if (inner.find('"') == std::string_view::npos) {
+            while (!inner.empty() && isAsciiSpace(inner.front())) {
+                inner.remove_prefix(1);
+            }
+            while (!inner.empty() && isAsciiSpace(inner.back())) {
+                inner.remove_suffix(1);
+            }
+            return inner.empty() ? std::string{} : quoteFtsPhrase(inner);
+        }
+    }
+    // Split on ASCII whitespace and punctuation while keeping ASCII alphanumerics and
+    // non-ASCII UTF-8 bytes intact; quote every token so FTS5 operators (AND/OR/NOT/NEAR/:/^*)
+    // are always treated as literal terms.
+    constexpr std::size_t kMaxTerms = 64;
+    std::vector<std::string_view> terms;
+    std::unordered_set<std::string_view> seen;
+    std::size_t pos = 0;
+    while (pos < query.size() && terms.size() < kMaxTerms) {
+        auto isTermByte = [](unsigned char uc) {
+            return uc >= 0x80U || std::isalnum(uc) != 0;
+        };
+        while (pos < query.size() && !isTermByte(static_cast<unsigned char>(query[pos]))) {
+            ++pos;
+        }
+        const std::size_t start = pos;
+        while (pos < query.size() && isTermByte(static_cast<unsigned char>(query[pos]))) {
+            ++pos;
+        }
+        if (pos > start) {
+            const auto term = query.substr(start, pos - start);
+            if (seen.insert(term).second) {
+                terms.push_back(term);
+            }
+        }
+    }
+    if (terms.empty()) {
+        return quoteFtsPhrase(query);
+    }
+    std::string ftsQuery;
+    for (std::size_t i = 0; i < terms.size(); ++i) {
+        if (i > 0) {
+            ftsQuery += " AND ";
+        }
+        ftsQuery += quoteFtsPhrase(terms[i]);
+        std::size_t codePoints = 0;
+        for (char c : terms[i]) {
+            if ((static_cast<unsigned char>(c) & 0xc0U) != 0x80U) {
+                ++codePoints;
+            }
+        }
+        if (codePoints >= 4) {
+            ftsQuery += '*';
+        }
+    }
+    return ftsQuery;
+}
+
+Outcome<sqlite3_int64> maxBodiesRowid(sqlite3* db) {
+    auto stmt = prepare(db, "SELECT COALESCE(MAX(rowid), 0) FROM bodies");
+    if (!stmt || sqlite3_step(stmt.get()) != SQLITE_ROW) {
+        return std::unexpected(kIndexError);
+    }
+    return sqlite3_column_int64(stmt.get(), 0);
 }
 } // namespace
 
@@ -206,6 +305,11 @@ Outcome<void> updateIndex(const fs::path& root, std::span<const CachedPaper> pap
         if (rc != SQLITE_DONE)
             return std::unexpected(kIndexError);
     }
+    if (const auto bodiesMax = maxBodiesRowid(db); !bodiesMax) {
+        return std::unexpected(bodiesMax.error());
+    } else {
+        last = std::max(last, *bodiesMax);
+    }
     auto keys = prepare(db, kInsertKey);
     auto bodies = prepare(db, kInsertBody);
     if (!keys || !bodies)
@@ -259,10 +363,13 @@ Outcome<void> indexPaper(const fs::path& root, const CachedPaper& paper) {
     }
     sqlite3_int64 nextRow = 1;
     {
-        auto maxStmt = prepare(db, "SELECT COALESCE(MAX(rowid), 0) + 1 FROM manifest");
+        auto maxStmt = prepare(db, "SELECT COALESCE(MAX(rowid), 0) FROM manifest");
         if (!maxStmt || sqlite3_step(maxStmt.get()) != SQLITE_ROW)
             return std::unexpected(kIndexError);
-        nextRow = sqlite3_column_int64(maxStmt.get(), 0);
+        const auto bodiesMax = maxBodiesRowid(db);
+        if (!bodiesMax)
+            return std::unexpected(bodiesMax.error());
+        nextRow = std::max(sqlite3_column_int64(maxStmt.get(), 0), *bodiesMax) + 1;
     }
     auto keys = prepare(db, kInsertKey);
     auto bodies = prepare(db, kInsertBody);
@@ -274,11 +381,62 @@ Outcome<void> indexPaper(const fs::path& root, const CachedPaper& paper) {
     return {};
 }
 
+Outcome<void> removeFromIndex(const fs::path& root, std::string_view hash) {
+    if (hash.empty()) {
+        return {};
+    }
+    const auto path = root / kIndexName;
+    std::error_code ec;
+    if (!fs::exists(path, ec) || ec) {
+        return {};
+    }
+    auto connection = openIndex(path, SQLITE_OPEN_READWRITE);
+    if (!connection) {
+        return std::unexpected(connection.error());
+    }
+    auto* db = connection->get();
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        return std::unexpected(kIndexError);
+    }
+    {
+        auto table = prepare(db, "SELECT 1 FROM sqlite_schema WHERE name='manifest'");
+        if (!table) {
+            return std::unexpected(kIndexError);
+        }
+        const int probe = sqlite3_step(table.get());
+        if (probe == SQLITE_DONE) {
+            if (sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK) {
+                return std::unexpected(kIndexError);
+            }
+            return {};
+        }
+        if (probe != SQLITE_ROW) {
+            return std::unexpected(kIndexError);
+        }
+    }
+    auto stmt = prepare(db, "DELETE FROM manifest WHERE hash = ?");
+    if (!stmt || !bindText(stmt.get(), hash) || sqlite3_step(stmt.get()) != SQLITE_DONE) {
+        return std::unexpected(kIndexError);
+    }
+    if (sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        return std::unexpected(kIndexError);
+    }
+    return {};
+}
+
 Outcome<void> matchBodies(const fs::path& root, const SearchRequest& request,
                           std::span<CachedPaper> papers) {
     const auto path = root / kIndexName;
     std::error_code existsEc;
     if (papers.empty() || !fs::exists(path, existsEc) || existsEc) {
+        return {};
+    }
+    const auto ftsQuery = buildFtsQuery(request.query);
+    if (ftsQuery.empty()) {
+        for (auto& paper : papers) {
+            paper.bodyMatch = false;
+            paper.bodyScore = 0.0;
+        }
         return {};
     }
     auto interrupted = [&request] { return request.stop.stop_requested() || request.expired(); };
@@ -303,30 +461,29 @@ Outcome<void> matchBodies(const fs::path& root, const SearchRequest& request,
         if (probe != SQLITE_ROW)
             return std::unexpected(kIndexError);
     }
-    auto stmt = prepare(connection->get(), "SELECT m.hash FROM bodies JOIN manifest m "
-                                           "ON m.rowid = bodies.rowid WHERE bodies MATCH ?");
-    // MATCH has its own expression language. Treat user input as one literal phrase.
-    std::string phrase = "\"";
-    for (char c : request.query) {
-        if (c == '"') {
-            phrase += '"';
-        }
-        phrase += c;
-    }
-    phrase += '"';
+    auto stmt = prepare(connection->get(),
+                        "SELECT m.hash, bm25(bodies) FROM bodies JOIN manifest m "
+                        "ON m.rowid = bodies.rowid WHERE bodies MATCH ? ORDER BY bm25(bodies)");
     if (interrupted())
         return std::unexpected(request.stop.stop_requested() ? kCancelled : kTimeout);
-    if (!stmt || !bindText(stmt.get(), phrase)) {
+    if (!stmt || !bindText(stmt.get(), ftsQuery)) {
         return std::unexpected(kIndexError);
     }
-    std::unordered_set<std::string> matches;
+    std::unordered_map<std::string, double> matches;
     int rc;
     while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
         const auto* hash = sqlite3_column_text(stmt.get(), 0);
         if (!hash || sqlite3_column_bytes(stmt.get(), 0) != 64) {
             return std::unexpected(kIndexError);
         }
-        matches.emplace(reinterpret_cast<const char*>(hash), 64);
+        const double raw = sqlite3_column_double(stmt.get(), 1);
+        const double relevance = std::isfinite(raw) ? std::max(0.0, -raw) : 0.0;
+        const double score = 0.001 + 0.779 * (relevance / (1.0 + relevance));
+        auto [it, inserted] =
+            matches.emplace(std::string(reinterpret_cast<const char*>(hash), 64), score);
+        if (!inserted && score > it->second) {
+            it->second = score;
+        }
     }
     if (interrupted())
         return std::unexpected(request.stop.stop_requested() ? kCancelled : kTimeout);
@@ -336,8 +493,15 @@ Outcome<void> matchBodies(const fs::path& root, const SearchRequest& request,
     for (auto& paper : papers) {
         if (interrupted())
             return std::unexpected(request.stop.stop_requested() ? kCancelled : kTimeout);
-        paper.bodyMatch =
-            paper.fullText && paper.hash.starts_with(paper.id) && matches.contains(paper.hash);
+        if (paper.fullText && paper.hash.starts_with(paper.id)) {
+            if (const auto it = matches.find(paper.hash); it != matches.end()) {
+                paper.bodyMatch = true;
+                paper.bodyScore = it->second;
+                continue;
+            }
+        }
+        paper.bodyMatch = false;
+        paper.bodyScore = 0.0;
     }
     return {};
 }

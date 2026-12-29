@@ -32,7 +32,20 @@ std::expected<std::string, const char*> providerCredential(std::string field, bo
     return (*settings)[field].value_or(std::string{});
 }
 
+bool offlineMode() {
+    if (const auto* value = std::getenv("PAPERBRIDGE_OFFLINE"))
+        return std::string_view(value) == "1" || std::string_view(value) == "true";
+    const auto settings = readConfig();
+    if (!settings)
+        return false;
+    const auto value = (*settings)["offline_mode"];
+    return value ? value.value_or(false) : false;
+}
+
 bool permitted(Permission permission) {
+    if (offlineMode() && (permission == Permission::Providers ||
+                          permission == Permission::Browser || permission == Permission::Writes))
+        return false;
     struct Rule {
         const char *env, *field;
         bool standard;
@@ -80,6 +93,8 @@ std::expected<LibraryPolicy, const char*> resolveLibraryPolicy(LibraryUse use) {
     if ((!cloud && mode != "local" && mode != "hybrid") || (type != "user" && !(cloud && group)))
         return std::unexpected("Select a user library or a cloud group.");
     cloud = cloud || (mode == "hybrid" && use == LibraryUse::Change);
+    if (cloud && offlineMode())
+        return std::unexpected("Cloud Zotero is disabled in offline mode.");
     const auto* field = group ? "group_id" : "user_id";
     auto id = std::to_string((*cfg)[field].value_or<int64_t>(cloud ? -1 : 0));
     if (auto* overrideId = std::getenv(group ? "PAPERBRIDGE_GROUP_ID" : "PAPERBRIDGE_USER_ID"))

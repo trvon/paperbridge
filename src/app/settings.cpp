@@ -102,6 +102,7 @@ bool lockSettings(platform::DirectoryLock& lock) {
 
 std::span<const Setting> settings() {
     static const std::vector<Setting> all{
+        {"offline_mode", Switch, "false", false},
         {"allow_providers", Switch, "true", false},
         {"allow_zotero", Switch, "true", false},
         {"allow_writes", Switch, "false", false},
@@ -147,6 +148,8 @@ const Setting* findSetting(std::string_view name) {
 std::string overrideName(const Setting& setting) {
     if (setting.name.starts_with("grimmory_"))
         return {};
+    if (setting.name == "offline_mode")
+        return "PAPERBRIDGE_OFFLINE";
     std::string name = "PAPERBRIDGE_";
     for (const char c : setting.name)
         name += c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
@@ -204,7 +207,9 @@ Outcome<SettingValue> readSetting(const Setting& setting) {
         if (const auto* value = std::getenv(name.c_str())) {
             std::string text = value;
             if (setting.kind == Switch)
-                text = text == "1" ? "true" : "false";
+                text = (text == "1" || (setting.name == "offline_mode" && text == "true"))
+                           ? "true"
+                           : "false";
             return SettingValue{text, "environment"};
         }
     const auto table = readConfig();

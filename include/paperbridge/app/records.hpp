@@ -34,4 +34,15 @@ struct QuoteRequest {
 // Exact passages with their page. Pages are separated by form feeds.
 [[nodiscard]] Outcome<nlohmann::json> quotes(std::string_view text, const QuoteRequest& request);
 
+// Verifies corpus.json records against stored files/text blobs and detects orphan files.
+[[nodiscard]] Outcome<nlohmann::json> verifyCorpus(const std::filesystem::path& root);
+// Exports stored PDFs into a Grimmory-friendly directory tree:
+// <outDir>/<A-Z|0-9>/<Author> - <Title> [<id>].pdf
+[[nodiscard]] Outcome<nlohmann::json> exportGrimmoryTree(const std::filesystem::path& root,
+                                                         const std::filesystem::path& outDir,
+                                                         bool hardlink);
+// Merges usable records and BLAKE3-verified PDFs from srcRoot into dstRoot.
+[[nodiscard]] Outcome<nlohmann::json> mergeCorpus(const std::filesystem::path& dstRoot,
+                                                  const std::filesystem::path& srcRoot);
+
 } // namespace paperbridge

@@ -12,6 +12,7 @@ namespace paperbridge {
 // Changing the library and using the browser need a setting that turns them on. An environment
 // variable (1 or 0) overrides config.toml.
 enum class Permission { Providers, Library, Writes, Browser };
+[[nodiscard]] bool offlineMode();
 [[nodiscard]] bool permitted(Permission permission);
 // The absolute path of a pdftotext to use instead of the built-in reader, or empty.
 [[nodiscard]] std::string pdfExtractor();

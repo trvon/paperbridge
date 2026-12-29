@@ -30,6 +30,7 @@ struct CachedPaper {
     bool pdf;
     std::string hash;
     bool bodyMatch = false;
+    double bodyScore = 0.0;
     std::vector<std::string> authors{};
     std::string year{}, venue{}, url{};
     std::string abstractText{}; // Only if the caller asked for abstracts.

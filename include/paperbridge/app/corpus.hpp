@@ -26,6 +26,10 @@ inline constexpr Failure kInvalidCorpus{"invalid_corpus",
                                         std::span<const CachedPaper> papers);
 // Incrementally indexes a single paper's text if not already present in the FTS5 manifest.
 [[nodiscard]] Outcome<void> indexPaper(const std::filesystem::path& root, const CachedPaper& paper);
+// Removes a paper's hash from the FTS5 manifest so deleted or replaced records are excluded
+// from full-text matches without touching the contentless FTS5 table.
+[[nodiscard]] Outcome<void> removeFromIndex(const std::filesystem::path& root,
+                                            std::string_view hash);
 [[nodiscard]] Outcome<void> matchBodies(const std::filesystem::path& root,
                                         const SearchRequest& request,
                                         std::span<CachedPaper> papers);

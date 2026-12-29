@@ -578,17 +578,24 @@ int main(int argc, char** argv) {
     auto* remove = command(papers, "remove", "Delete a stored paper and its files");
     target(remove, storedId);
     auto* exported =
-        command(papers, "export", "Print stored papers as BibTeX, or as records with --json");
+        command(papers, "export", "Print stored papers as BibTeX, JSON or a Grimmory tree");
     exported->add_option("ID", id, "One stored paper. Default: all");
-    std::string format;
-    exported->add_option("--format", format, "bibtex (default) or json")
-        ->check(CLI::IsMember({"bibtex", "json"}));
+    std::string format, exportOut;
+    bool exportLink = false;
+    exported->add_option("--format", format, "bibtex (default), json or grimmory")
+        ->check(CLI::IsMember({"bibtex", "json", "grimmory"}));
+    exported->add_option("--out", exportOut, "Output directory for --format grimmory");
+    exported->add_flag("--link", exportLink, "Hard-link files instead of copying (--format grimmory)");
     auto* share = command(papers, "share", "Write a share manifest if the license allows it");
     target(share, storedId);
     bool checkOnly = false;
     share->add_flag("--check", checkOnly, "Only check the license");
     auto* reindex = command(papers, "reindex", "Rebuild the full-text index of stored papers");
     auto* corpusStatus = command(papers, "status", "Count stored papers");
+    auto* verify = command(papers, "verify", "Verify stored files against their BLAKE3 hashes");
+    auto* merge = command(papers, "merge", "Merge papers from another corpus into this one");
+    std::string mergeSrc;
+    merge->add_option("SRC", mergeSrc, "Source corpus directory")->required();
 
     std::size_t citeLimit = 10, citeOffset = 0;
     bool citeRefresh = false;
@@ -679,7 +686,7 @@ int main(int argc, char** argv) {
     std::string root;
     for (auto* sub :
          {serve, status, search, check, open, quote, draft, list, add, remove, exported, share,
-          reindex, corpusStatus, links[0], links[1], links[2], fetch.app(), read})
+          reindex, corpusStatus, verify, merge, links[0], links[1], links[2], fetch.app(), read})
         sub->add_option("--corpus", root, "Corpus directory (default: the configured one)");
 
     auto words = console::currentRoute({argv + 1, argv + argc});
@@ -851,8 +858,66 @@ int main(int argc, char** argv) {
                 std::cerr << "Notice: " << notice.at("type").get<std::string>() << '\n';
             return 0;
         }
-        if (*exported)
+        if (*exported) {
+            if (format == "grimmory") {
+                if (!id.empty())
+                    return refuse("papers export --format grimmory exports the full corpus; omit ID.");
+                if (exportOut.empty())
+                    return refuse("Use --out DIR with --format grimmory.");
+                auto summary = exportGrimmoryTree(policy->corpus, exportOut, exportLink);
+                if (!summary)
+                    return report(summary.error(), json);
+                if (json)
+                    std::cout << *summary << '\n';
+                else
+                    std::cout << "Exported " << summary->at("exported").get<std::size_t>()
+                              << " papers (skipped " << summary->at("skipped").get<std::size_t>()
+                              << ") to " << summary->at("out").get<std::string>() << '\n';
+                return 0;
+            }
+            if (!exportOut.empty() || exportLink)
+                return refuse("--out and --link require --format grimmory.");
             return exportPapers(*policy, id, json || format == "json");
+        }
+        if (*verify) {
+            auto checked = verifyCorpus(policy->corpus);
+            if (!checked)
+                return report(checked.error(), json);
+            if (json) {
+                std::cout << *checked << '\n';
+            } else {
+                const auto papersCount = checked->at("papers").get<std::size_t>();
+                const auto verifiedCount = checked->at("verified").get<std::size_t>();
+                const auto missingCount = checked->at("missing_files").size();
+                const auto corruptCount = checked->at("corrupt_files").size();
+                const auto missingTextCount = checked->at("missing_text").size();
+                const auto orphanCount = checked->at("orphan_files").size();
+                std::cout << "Verified " << verifiedCount << " of " << papersCount << " papers.\n";
+                if (missingCount)
+                    std::cout << "Missing files: " << missingCount << '\n';
+                if (corruptCount)
+                    std::cout << "Corrupt files: " << corruptCount << '\n';
+                if (missingTextCount)
+                    std::cout << "Missing text: " << missingTextCount << '\n';
+                if (orphanCount)
+                    std::cout << "Orphan files: " << orphanCount << '\n';
+                if (const auto damagedCount = checked->value("damaged_records", 0uz); damagedCount)
+                    std::cout << "Damaged records: " << damagedCount << '\n';
+            }
+            return checked->value("ok", false) ? 0 : 1;
+        }
+        if (*merge) {
+            auto merged = mergeCorpus(policy->corpus, mergeSrc);
+            if (!merged)
+                return report(merged.error(), json);
+            if (json)
+                std::cout << *merged << '\n';
+            else
+                std::cout << "Merged " << merged->at("merged").get<std::size_t>()
+                          << " papers (skipped " << merged->at("skipped").get<std::size_t>()
+                          << ", errors " << merged->at("errors").get<std::size_t>() << ").\n";
+            return merged->at("errors").get<std::size_t>() == 0 ? 0 : 1;
+        }
         if (*remove || *share) {
             const auto key = stored();
             if (!key)

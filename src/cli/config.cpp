@@ -106,6 +106,10 @@ std::optional<int> Config::run(bool json) {
 }
 
 int Config::init(bool json) {
+    if (offlineMode())
+        return console::report(
+            {"provider_disabled", "Offline mode is enabled. Disable offline_mode to run config init."},
+            json);
     if (!permitted(Permission::Library))
         return console::report({"invalid_config", "Zotero is off. Run config set allow_zotero "
                                                   "true first."},
@@ -272,9 +276,12 @@ int Config::check(bool json) {
         }
         if (problems.empty()) {
             if (const auto library = resolveLibraryPolicy();
-                !library && connected && permitted(Permission::Library))
-                problem(std::string("Zotero: ") + library.error());
-            else if (!library && permitted(Permission::Library))
+                !library && connected && permitted(Permission::Library)) {
+                if (offlineMode())
+                    notes.push_back(std::string("Zotero: ") + library.error());
+                else
+                    problem(std::string("Zotero: ") + library.error());
+            } else if (!library && permitted(Permission::Library))
                 notes.push_back("No Zotero library is connected. Run paperbridge config init.");
             if (!permitted(Permission::Library))
                 notes.push_back("Zotero is off: allow_zotero is false.");
