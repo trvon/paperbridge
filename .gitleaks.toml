@@ -1,0 +1,11 @@
+title = "paperbridge gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow synthetic test credentials in unit/integration test suites"
+paths = [
+  '''^tests/cpp/.*\.py$''',
+  '''^tests/fixtures/''',
+]

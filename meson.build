@@ -4,6 +4,11 @@ add_project_arguments('-DPAPERBRIDGE_VERSION="' + meson.project_version() + '"',
 
 # conan/hardened has the same flags for the libraries.
 cpp = meson.get_compiler('cpp')
+if not cpp.compiles('#include <stop_token>\nstd::stop_token t;\n', name: 'std::stop_token')
+  if cpp.has_argument('-fexperimental-library')
+    add_project_arguments('-fexperimental-library', language: 'cpp')
+  endif
+endif
 if get_option('hardened')
   add_project_arguments(cpp.get_supported_arguments(
     '-fstack-protector-strong', '-ftrivial-auto-var-init=zero', '-fstrict-flex-arrays=3',

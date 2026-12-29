@@ -685,8 +685,8 @@ Outcome<Json> repairCorpus(const fs::path& root) try {
             continue;
 
         const auto normPath = path.lexically_normal();
-        const auto normStr = normPath.string();
-        const auto textPrefix = textBase.string() + fs::path::preferred_separator;
+        const auto normStr = normPath.generic_string();
+        const auto textPrefix = textBase.generic_string() + '/';
         if (normStr.starts_with(textPrefix)) {
             std::error_code rmEc;
             if (fs::remove(normPath, rmEc) && !rmEc)
@@ -695,7 +695,7 @@ Outcome<Json> repairCorpus(const fs::path& root) try {
                 ++failed;
             continue;
         }
-        const auto filesPrefix = filesBase.string() + fs::path::preferred_separator;
+        const auto filesPrefix = filesBase.generic_string() + '/';
         if (!normStr.starts_with(filesPrefix))
             continue;
 
