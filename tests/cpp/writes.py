@@ -324,7 +324,7 @@ class Writes(unittest.TestCase):
                 self.assertEqual(len(api.writes), 1)
         with self.session() as (api, call):
             api.stall = True
-            out = call("create_item", item=ARTICLE, timeout_ms=300)
+            out = call("create_item", item=ARTICLE, timeout_ms=1000)
             self.assertEqual((out["error"], out["retryable"]), ("write_unknown", False))
             self.assertIn("items/NEWK2345", api.store)
             self.assertEqual(len(api.writes), 1)

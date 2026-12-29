@@ -76,6 +76,8 @@ class Case(unittest.TestCase):
 
 class StandIn(Case):
     def lock(self, pid):
+        if os.name == "nt":
+            self.skipTest("SingletonLock symlinks are POSIX-only")
         self.profile.mkdir(parents=True, exist_ok=True)
         lock = self.profile / "SingletonLock"
         lock.unlink(missing_ok=True)

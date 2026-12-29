@@ -22,7 +22,7 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SYSTEM = {
     name: os.environ[name]
-    for name in ("SystemRoot", "TEMP", "TMP")
+    for name in ("SystemRoot", "TEMP", "TMP", "PATH")
     if name in os.environ
 }
 
@@ -58,7 +58,7 @@ def environment(env):
     if pdftotext := env.get("PAPERBRIDGE_PDFTOTEXT"):
         tool_dir = os.path.dirname(pdftotext)
         if tool_dir:
-            existing = env.get("PATH", "")
+            existing = env.get("PATH", SYSTEM.get("PATH", ""))
             env["PATH"] = f"{tool_dir};{existing}" if existing else tool_dir
     return SYSTEM | env
 
