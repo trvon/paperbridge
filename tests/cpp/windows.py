@@ -12,6 +12,7 @@ import os
 import pathlib
 import runpy
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -22,9 +23,16 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SYSTEM = {
     name: os.environ[name]
-    for name in ("SystemRoot", "TEMP", "TMP", "PATH")
+    for name in ("SystemRoot", "TEMP", "TMP")
     if name in os.environ
 }
+
+# Git for Windows ships a ucrt64 pdftotext.EXE that fails under Environment::Minimal stdin.
+# Built-in zpdf extraction is tested natively across all Windows suites.
+_which = shutil.which
+shutil.which = lambda cmd, *a, **kw: (
+    None if cmd == "pdftotext" else _which(cmd, *a, **kw)
+)
 
 
 def missing(what):

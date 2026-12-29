@@ -787,8 +787,13 @@ Outcome<std::string> dispatch(const LibraryPolicy& policy, const LibraryWrite& w
     budget.session.pages.clear();
     if (!code) {
         long sent = 0;
+        curl_off_t uploaded = 0;
+        curl_off_t pretransfer = 0;
         curl_easy_getinfo(handle, CURLINFO_REQUEST_SIZE, &sent);
-        return std::unexpected(sent > 0 ? uncertain : code.error());
+        curl_easy_getinfo(handle, CURLINFO_SIZE_UPLOAD_T, &uploaded);
+        curl_easy_getinfo(handle, CURLINFO_PRETRANSFER_TIME_T, &pretransfer);
+        return std::unexpected(
+            (sent > 0 || uploaded > 0 || pretransfer > 0) ? uncertain : code.error());
     }
     auto pause = delay(header(handle, "Backoff"), false);
     if (*code == 429 || *code == 503)
