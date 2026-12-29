@@ -6,7 +6,12 @@ cd "$(dirname "$0")/../../.."
 platform="${1:-linux/amd64}"
 shift || true
 name="paperbridge-linux-${platform#*/}"
-docker build -q --platform "$platform" -t "$name" scripts/dev/linux >/dev/null
+build_flags=(-q)
+if [[ -n "${CI:-}" ]]; then
+  build_flags=(--progress=plain)
+fi
+[[ "$(uname)" != Linux ]] || build_flags+=(--network=host)
+docker build "${build_flags[@]}" --platform "$platform" -t "$name" scripts/dev/linux >/dev/null
 # The work tree is read-only for the container. The libraries and the program are kept.
 out="$PWD/target/cpp-${platform/\//-}"
 mkdir -p "$out"
