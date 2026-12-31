@@ -54,6 +54,7 @@ struct QuoteRequest {
                                                     std::size_t limit, std::stop_token stop = {});
 // Backfills missing authors/venue/year/title on stored papers with DOI or arXiv ID via Crossref.
 [[nodiscard]] Outcome<nlohmann::json> enrichCorpus(const LocalPolicy& policy, std::size_t limit,
-                                                   bool dryRun, std::stop_token stop = {});
+                                                   bool dryRun, std::size_t concurrency = 4,
+                                                   std::stop_token stop = {});
 
 } // namespace paperbridge

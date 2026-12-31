@@ -537,7 +537,8 @@ constexpr auto kCatalogCacheSchema = R"sql(
         yams INTEGER NOT NULL,
         authors_json TEXT NOT NULL,
         abstract_text TEXT NOT NULL,
-        summary_json TEXT NOT NULL DEFAULT ''
+        summary_json TEXT NOT NULL DEFAULT '',
+        title_folded TEXT NOT NULL DEFAULT ''
     );
 )sql";
 
@@ -708,9 +709,11 @@ std::optional<std::vector<CachedPaper>> readCachedCatalogPapers(
     const char* sql =
         abstracts
             ? "SELECT id, title, doi, arxiv_id, isbn, year, venue, url, hash, full_text, pdf, "
-              "yams, authors_json, abstract_text FROM catalog_cache ORDER BY seq LIMIT ? OFFSET ?"
+              "yams, authors_json, abstract_text, title_folded FROM catalog_cache ORDER BY seq "
+              "LIMIT ? OFFSET ?"
             : "SELECT id, title, doi, arxiv_id, isbn, year, venue, url, hash, full_text, pdf, "
-              "yams, authors_json, '' FROM catalog_cache ORDER BY seq LIMIT ? OFFSET ?";
+              "yams, authors_json, '', title_folded FROM catalog_cache ORDER BY seq "
+              "LIMIT ? OFFSET ?";
     auto stmt = prepare(db, sql);
     if (!stmt)
         return std::nullopt;
@@ -771,6 +774,7 @@ std::optional<std::vector<CachedPaper>> readCachedCatalogPapers(
         }
         if (abstracts)
             row.abstractText = colString(stmt.get(), 13);
+        row.titleFolded = colString(stmt.get(), 14);
         papers.push_back(std::move(row));
     }
     if (rc != SQLITE_DONE)
@@ -799,20 +803,33 @@ void syncCatalogCache(const fs::path& root, const platform::FileStamp& readStamp
             static_cast<void>(sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr));
             return;
         }
-        // Upgrade older catalog_cache tables that lacked summary_json.
+        // Upgrade older catalog_cache tables that lacked summary_json or title_folded.
         const bool addedSummaryCol =
             sqlite3_exec(db,
                          "ALTER TABLE catalog_cache ADD COLUMN summary_json TEXT NOT NULL "
                          "DEFAULT ''",
                          nullptr, nullptr, nullptr) == SQLITE_OK;
-        bool needsSummaries = addedSummaryCol;
-        if (!needsSummaries && !summaries.empty()) {
+        const bool addedFoldedCol =
+            sqlite3_exec(db,
+                         "ALTER TABLE catalog_cache ADD COLUMN title_folded TEXT NOT NULL "
+                         "DEFAULT ''",
+                         nullptr, nullptr, nullptr) == SQLITE_OK;
+        // Track schema version via PRAGMA user_version so punctuation-only titles (whose folded
+        // form is legitimately empty) do not trigger repeated rebuilds.
+        constexpr sqlite3_int64 kCatalogCacheVersion = 2;
+        sqlite3_int64 currentVer = 0;
+        if (auto verStmt = prepare(db, "PRAGMA user_version");
+            verStmt && sqlite3_step(verStmt.get()) == SQLITE_ROW)
+            currentVer = sqlite3_column_int64(verStmt.get(), 0);
+        bool needsRefresh =
+            addedSummaryCol || addedFoldedCol || currentVer < kCatalogCacheVersion;
+        if (!needsRefresh && !summaries.empty()) {
             auto emptyCheck =
                 prepare(db, "SELECT 1 FROM catalog_cache WHERE summary_json = '' LIMIT 1");
             if (!emptyCheck || sqlite3_step(emptyCheck.get()) == SQLITE_ROW)
-                needsSummaries = true;
+                needsRefresh = true;
         }
-        if (!needsSummaries && catalogMetaMatches(db, readStamp, nullptr)) {
+        if (!needsRefresh && catalogMetaMatches(db, readStamp, nullptr)) {
             static_cast<void>(sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr));
             return;
         }
@@ -824,8 +841,8 @@ void syncCatalogCache(const fs::path& root, const platform::FileStamp& readStamp
         auto ins = prepare(
             db,
             "INSERT INTO catalog_cache(seq, id, title, doi, arxiv_id, isbn, year, venue, url, "
-            "hash, full_text, pdf, yams, authors_json, abstract_text, summary_json) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+            "hash, full_text, pdf, yams, authors_json, abstract_text, summary_json, title_folded) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
         if (!ins) {
             static_cast<void>(sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr));
             return;
@@ -859,6 +876,8 @@ void syncCatalogCache(const fs::path& root, const platform::FileStamp& readStamp
             }
             const std::string_view summary =
                 idx < summaries.size() ? std::string_view(summaries[idx]) : std::string_view{};
+            const auto foldedTitle =
+                p.titleFolded.empty() ? foldedTitleWords(p.title) : p.titleFolded;
             if (sqlite3_reset(ins.get()) != SQLITE_OK ||
                 sqlite3_bind_int64(ins.get(), 1, seq++) != SQLITE_OK ||
                 !bindCol(ins.get(), 2, p.id) || !bindCol(ins.get(), 3, p.title) ||
@@ -870,7 +889,8 @@ void syncCatalogCache(const fs::path& root, const platform::FileStamp& readStamp
                 sqlite3_bind_int(ins.get(), 12, p.pdf ? 1 : 0) != SQLITE_OK ||
                 sqlite3_bind_int(ins.get(), 13, p.yams ? 1 : 0) != SQLITE_OK ||
                 !bindCol(ins.get(), 14, authorsPacked) || !bindCol(ins.get(), 15, p.abstractText) ||
-                !bindCol(ins.get(), 16, summary) || sqlite3_step(ins.get()) != SQLITE_DONE) {
+                !bindCol(ins.get(), 16, summary) || !bindCol(ins.get(), 17, foldedTitle) ||
+                sqlite3_step(ins.get()) != SQLITE_DONE) {
                 static_cast<void>(sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr));
                 return;
             }
@@ -897,6 +917,7 @@ void syncCatalogCache(const fs::path& root, const platform::FileStamp& readStamp
             static_cast<void>(sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr));
             return;
         }
+        static_cast<void>(sqlite3_exec(db, "PRAGMA user_version = 2", nullptr, nullptr, nullptr));
         static_cast<void>(sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr));
     } catch (...) {
     }

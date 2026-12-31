@@ -18,6 +18,7 @@ struct SearchRequest {
     std::stop_token stop{};
     using Clock = std::chrono::steady_clock;
     Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(6000);
+    bool snippets = false;
 
     [[nodiscard]] bool expired() const { return Clock::now() >= deadline; }
 };
@@ -37,6 +38,8 @@ struct CachedPaper {
     bool yams = false;          // YAMS has it too.
     std::string arxivId{};
     std::string isbn{};
+    std::string bodySnippet{};
+    std::string titleFolded{};
 };
 
 struct SearchHit {
@@ -51,6 +54,7 @@ struct SearchPage {
 };
 
 [[nodiscard]] std::string normalizedTitle(const std::string& value);
+[[nodiscard]] std::string foldedTitleWords(std::string_view value);
 [[nodiscard]] std::string normalizedDoi(const std::string& value);
 enum class SearchError { InvalidQuery, InvalidWindow, InvalidCatalog, Timeout, Cancelled };
 

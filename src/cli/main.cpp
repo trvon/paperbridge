@@ -24,6 +24,7 @@
 
 #include <nlohmann/json.hpp>
 #include <CLI/CLI.hpp>
+#include <curl/curl.h>
 
 #include <chrono>
 #include <filesystem>
@@ -395,7 +396,8 @@ int listPapers(const LocalPolicy& policy, std::size_t limit, std::size_t offset,
     return 0;
 }
 
-int exportPapers(const LocalPolicy& policy, const std::string& id, bool json) {
+int exportPapers(const LocalPolicy& policy, const std::string& id, bool jsonOut, bool jsonFormat,
+                 const std::string& outPath = {}) {
     Json rows = Json::array();
     std::size_t damaged = 0;
     if (!id.empty()) {
@@ -403,22 +405,87 @@ int exportPapers(const LocalPolicy& policy, const std::string& id, bool json) {
         if (stored)
             rows.push_back(std::move(*stored));
         else
-            return report(stored.error(), json);
+            return report(stored.error(), jsonOut);
     } else if (fs::exists(policy.corpus / "corpus.json")) {
         auto catalog = loadCatalog(policy.corpus, &damaged);
         if (!catalog)
-            return report(catalog.error(), json);
+            return report(catalog.error(), jsonOut);
         rows = **catalog;
     }
-    Json exported = Json::object();
-    noteDamaged(exported, damaged, json);
-    if (json) {
-        exported["papers"] = std::move(rows);
-        std::cout << exported << '\n';
+    std::string payload;
+    if (jsonFormat) {
+        Json exported = Json::object();
+        if (outPath.empty())
+            noteDamaged(exported, damaged, jsonOut);
+        exported["papers"] = rows;
+        payload = exported.dump() + '\n';
+    } else {
+        for (const auto& row : rows) {
+            payload += bibtex(row.at("paper").at("metadata"));
+            if (rows.size() > 1)
+                payload.push_back('\n');
+        }
+    }
+    if (!outPath.empty()) {
+        if (outPath.ends_with('/') || outPath.ends_with('\\'))
+            return report(Failure{"invalid_input", "Export --out must be a file path."}, jsonOut);
+        const fs::path dst(outPath);
+        auto checkPathSafe = [](const fs::path& p) -> bool {
+            std::error_code ec;
+            fs::path cur;
+            for (const auto& comp : p) {
+                cur /= comp;
+                const auto st = fs::symlink_status(cur, ec);
+                if (ec) {
+                    if (ec == std::errc::no_such_file_or_directory) {
+                        ec.clear();
+                        continue;
+                    }
+                    return false;
+                }
+                if (fs::is_symlink(st))
+                    return false;
+            }
+            return true;
+        };
+        std::error_code dstEc;
+        const auto dstStatus = fs::symlink_status(dst, dstEc);
+        if (!dstEc && (fs::is_symlink(dstStatus) || fs::is_directory(dstStatus)))
+            return report(
+                Failure{"invalid_input", "Export --out must not be a symlink or directory."},
+                jsonOut);
+        if (!checkPathSafe(dst))
+            return report(Failure{"invalid_input", "Refusing to write export through a symlink."},
+                          jsonOut);
+        if (dst.has_parent_path()) {
+            std::error_code ec;
+            fs::create_directories(dst.parent_path(), ec);
+            if (ec)
+                return report(Failure{"io_error", "Could not create export output directory."},
+                              jsonOut);
+        }
+        const fs::path parent = dst.has_parent_path() ? dst.parent_path() : fs::current_path();
+        if (!checkPathSafe(parent) || !checkPathSafe(dst))
+            return report(Failure{"invalid_input", "Refusing to write export through a symlink."},
+                          jsonOut);
+        platform::StagedFile staged(parent, ".paperbridge-export-", payload);
+        if (!staged.ready() || !staged.replace(dst))
+            return report(Failure{"io_error", "Could not write export file."}, jsonOut);
+        Json summary = {{"exported", rows.size()},
+                        {"format", jsonFormat ? "json" : "bibtex"},
+                        {"out", dst.string()}};
+        noteDamaged(summary, damaged, jsonOut);
+        if (jsonOut)
+            std::cout << summary << '\n';
+        else
+            std::cout << "Exported " << rows.size() << " papers to " << dst.string() << '\n';
         return 0;
     }
-    for (const auto& row : rows)
-        std::cout << bibtex(row.at("paper").at("metadata")) << (rows.size() > 1 ? "\n" : "");
+    if (!jsonFormat) {
+        Json ignored = Json::object();
+        noteDamaged(ignored, damaged, jsonOut);
+    }
+    std::cout << payload;
     return 0;
 }
 
@@ -456,6 +523,10 @@ std::string unknownCommand(const CLI::App& app, const std::vector<std::string>& 
 } // namespace
 
 int main(int argc, char** argv) {
+    struct CurlGlobal {
+        CurlGlobal() { curl_global_init(CURL_GLOBAL_DEFAULT); }
+        ~CurlGlobal() { curl_global_cleanup(); }
+    } curlGlobal;
     platform::prepareStreams();
     if (argc == 2 && std::string_view(argv[1]) == kPdfText)
         return writePdfText();
@@ -540,6 +611,8 @@ int main(int argc, char** argv) {
         ->check(CLI::IsMember({"compact", "full"}));
     search->add_option("--abstract-max-chars", abstractChars,
                        "Abstract length with --detail full (default 280; 0: no limit)");
+    search->add_flag("--snippets", query.snippets,
+                     "Include FTS5 full-text match snippets on local hits");
     std::string searchLog;
     bool logYams = false;
     search->add_option("--audit-jsonl", searchLog,
@@ -620,7 +693,7 @@ int main(int argc, char** argv) {
     bool exportIncremental = false;
     exported->add_option("--format", format, "bibtex (default), json or grimmory")
         ->check(CLI::IsMember({"bibtex", "json", "grimmory"}));
-    exported->add_option("--out", exportOut, "Output directory for --format grimmory");
+    exported->add_option("--out", exportOut, "Output file (bibtex/json) or directory (grimmory)");
     exported->add_flag("--link", exportLink, "Hard-link files instead of copying (--format grimmory)");
     exported->add_flag("--incremental", exportIncremental,
                        "Skip papers whose [<id>].pdf already exists in --out (--format grimmory)");
@@ -659,9 +732,14 @@ int main(int argc, char** argv) {
     auto* enrich =
         command(papers, "enrich", "Backfill missing authors/venue/year on stored papers via Crossref");
     std::size_t enrichLimit = 20;
+    std::size_t enrichConcurrency = 4;
     bool enrichDryRun = false;
     enrich->add_option("--limit", enrichLimit, "Maximum incomplete papers to inspect (default 20)")
         ->check(CLI::Range(1, 200));
+    enrich
+        ->add_option("--concurrency", enrichConcurrency,
+                     "Parallel Crossref lookups (default 4, range 1..8)")
+        ->check(CLI::Range(1, 8));
     enrich->add_flag("--dry-run", enrichDryRun, "Preview enrichable papers without modifying corpus.json");
 
     std::size_t citeLimit = 10, citeOffset = 0;
@@ -945,9 +1023,12 @@ int main(int argc, char** argv) {
                               << ") to " << summary->at("out").get<std::string>() << '\n';
                 return 0;
             }
-            if (!exportOut.empty() || exportLink || exportIncremental)
-                return refuse("--out, --link, and --incremental require --format grimmory.");
-            return exportPapers(*policy, id, json || format == "json");
+            if (exportLink || exportIncremental)
+                return refuse("--link and --incremental require --format grimmory.");
+            if (!exportOut.empty() && format.empty())
+                return refuse("Specify --format bibtex, json, or grimmory when using --out.");
+            const bool jsonFormat = format == "json" || (format.empty() && json);
+            return exportPapers(*policy, id, json, jsonFormat, exportOut);
         }
         if (*seedRefs) {
             auto seeded = seedPaperRefs(*policy, seedRefId, seedRefLimit);
@@ -963,7 +1044,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (*enrich) {
-            auto res = enrichCorpus(*policy, enrichLimit, enrichDryRun);
+            auto res = enrichCorpus(*policy, enrichLimit, enrichDryRun, enrichConcurrency);
             if (!res)
                 return report(res.error(), json);
             if (json)
@@ -1090,16 +1171,25 @@ int main(int argc, char** argv) {
                 return report({"invalid_input", "--cache only searches stored papers. Remove it, "
                                                 "or use --sources paperseed."},
                               json);
+            const bool cacheOnly = cache == "only" && sources.empty();
             const bool mixed =
                 grimmory && sources.size() == 2 && std::ranges::contains(sources, "paperseed");
             Outcome<Json> page;
-            if (local || mixed) {
+            if (local || mixed || cacheOnly) {
                 const SearchDetail shown{detail == "full", abstractChars};
-                page = mixed ? federatedSearch(*policy, query, Snapshots::Configured,
-                                               {.detail = shown})
-                             : localSearch(*policy, query, shown);
+                if (mixed)
+                    page = federatedSearch(*policy, query, Snapshots::Configured,
+                                           {.detail = shown});
+                else if (cacheOnly && workspaceReady())
+                    page = federatedSearch(*policy, query, Snapshots::Disabled,
+                                           {.paperseed = true,
+                                            .research = true,
+                                            .grimmory = false,
+                                            .detail = shown});
+                else
+                    page = localSearch(*policy, query, shown);
                 if (page) {
-                    if (cache == "only" && sources.empty())
+                    if (cache == "only" && sources.empty() && !workspaceReady())
                         noteSource(*page, "sources_skipped", "research", "yams_not_ready");
                     finishPage(*page, shown);
                 }

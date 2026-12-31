@@ -184,6 +184,10 @@ std::string normalizedTitle(const std::string& value) {
     return words(fold(value));
 }
 
+std::string foldedTitleWords(std::string_view value) {
+    return words(fold(std::string(value)));
+}
+
 std::string normalizedDoi(const std::string& value) {
     return doiKey(fold(value));
 }
@@ -241,8 +245,16 @@ std::expected<SearchPage, SearchError> searchCache(const SearchRequest& request,
             paper.arxivId = arxivKey(paper.arxivId);
         if (!paper.isbn.empty())
             paper.isbn = isbnKey(paper.isbn);
-        const auto title = words(fold(paper.title));
-        const auto padded = ' ' + title + ' ';
+        const std::string computedTitle =
+            paper.titleFolded.empty() ? words(fold(paper.title)) : std::string{};
+        const std::string_view title =
+            paper.titleFolded.empty() ? std::string_view(computedTitle)
+                                      : std::string_view(paper.titleFolded);
+        std::string padded;
+        padded.reserve(title.size() + 2);
+        padded.push_back(' ');
+        padded.append(title);
+        padded.push_back(' ');
         std::string kind;
         double score = 1.0;
         if (!doi.empty()) {
