@@ -1,4 +1,5 @@
 #include <paperbridge/app/corpus.hpp>
+#include <paperbridge/app/identity.hpp>
 #include <paperbridge/app/platform.hpp>
 
 #include <nlohmann/json.hpp>
@@ -538,7 +539,11 @@ constexpr auto kCatalogCacheSchema = R"sql(
         authors_json TEXT NOT NULL,
         abstract_text TEXT NOT NULL,
         summary_json TEXT NOT NULL DEFAULT '',
-        title_folded TEXT NOT NULL DEFAULT ''
+        title_folded TEXT NOT NULL DEFAULT '',
+        row_json TEXT NOT NULL DEFAULT '',
+        doi_norm TEXT NOT NULL DEFAULT '',
+        arxiv_norm TEXT NOT NULL DEFAULT '',
+        isbn_norm TEXT NOT NULL DEFAULT ''
     );
 )sql";
 
@@ -633,8 +638,7 @@ readCachedCatalogSummaries(const fs::path& root, std::size_t offset, std::size_t
     std::size_t damaged = 0;
     if (!catalogMetaMatches(db, *stamp, &damaged))
         return std::nullopt;
-    if (damagedOut)
-        *damagedOut = damaged;
+    std::size_t totalVal = 0;
     if (totalOut) {
         auto countStmt = prepare(db, "SELECT COUNT(*) FROM catalog_cache");
         if (!countStmt || sqlite3_step(countStmt.get()) != SQLITE_ROW)
@@ -642,7 +646,7 @@ readCachedCatalogSummaries(const fs::path& root, std::size_t offset, std::size_t
         const auto cnt = sqlite3_column_int64(countStmt.get(), 0);
         if (cnt < 0)
             return std::nullopt;
-        *totalOut = static_cast<std::size_t>(cnt);
+        totalVal = static_cast<std::size_t>(cnt);
     }
     auto stmt =
         prepare(db, "SELECT summary_json FROM catalog_cache ORDER BY seq LIMIT ? OFFSET ?");
@@ -671,6 +675,10 @@ readCachedCatalogSummaries(const fs::path& root, std::size_t offset, std::size_t
     }
     if (rc != SQLITE_DONE)
         return std::nullopt;
+    if (totalOut)
+        *totalOut = totalVal;
+    if (damagedOut)
+        *damagedOut = damaged;
     return out;
 }
 
@@ -695,8 +703,11 @@ std::optional<std::vector<CachedPaper>> readCachedCatalogPapers(
     std::size_t damaged = 0;
     if (!catalogMetaMatches(db, *stamp, &damaged))
         return std::nullopt;
-    if (damagedOut)
-        *damagedOut = damaged;
+    if (auto verStmt = prepare(db, "PRAGMA user_version");
+        !verStmt || sqlite3_step(verStmt.get()) != SQLITE_ROW ||
+        sqlite3_column_int64(verStmt.get(), 0) < 3)
+        return std::nullopt;
+    std::size_t totalVal = 0;
     if (totalOut) {
         auto countStmt = prepare(db, "SELECT COUNT(*) FROM catalog_cache");
         if (!countStmt || sqlite3_step(countStmt.get()) != SQLITE_ROW)
@@ -704,7 +715,7 @@ std::optional<std::vector<CachedPaper>> readCachedCatalogPapers(
         const auto cnt = sqlite3_column_int64(countStmt.get(), 0);
         if (cnt < 0)
             return std::nullopt;
-        *totalOut = static_cast<std::size_t>(cnt);
+        totalVal = static_cast<std::size_t>(cnt);
     }
     const char* sql =
         abstracts
@@ -779,12 +790,154 @@ std::optional<std::vector<CachedPaper>> readCachedCatalogPapers(
     }
     if (rc != SQLITE_DONE)
         return std::nullopt;
+    if (totalOut)
+        *totalOut = totalVal;
+    if (damagedOut)
+        *damagedOut = damaged;
     return papers;
+}
+
+std::optional<CatalogRowLookup> readCachedCatalogRow(const fs::path& root, std::string_view id,
+                                                     bool allowHashPrefix,
+                                                     std::string_view doiNorm,
+                                                     std::string_view arxivNorm,
+                                                     std::string_view isbnNorm) {
+    const auto manifest = root / "corpus.json";
+    const auto stamp = platform::fileStamp(manifest);
+    if (!stamp)
+        return std::nullopt;
+    const auto indexPath = root / kIndexName;
+    std::error_code ec;
+    if (!fs::exists(indexPath, ec) || ec)
+        return std::nullopt;
+    auto connection = openIndex(indexPath, SQLITE_OPEN_READONLY);
+    if (!connection)
+        return std::nullopt;
+    auto* db = connection->get();
+    ReadTx tx(db);
+    if (!tx.active)
+        return std::nullopt;
+    if (!catalogMetaMatches(db, *stamp, nullptr))
+        return std::nullopt;
+    sqlite3_int64 ver = 0;
+    if (auto verStmt = prepare(db, "PRAGMA user_version");
+        !verStmt || sqlite3_step(verStmt.get()) != SQLITE_ROW)
+        return std::nullopt;
+    else
+        ver = sqlite3_column_int64(verStmt.get(), 0);
+    if (ver < 3)
+        return std::nullopt;
+
+    auto bindSv = [](sqlite3_stmt* s, int idx, std::string_view v) {
+        return sqlite3_bind_text64(s, idx, v.data(), v.size(), SQLITE_TRANSIENT, SQLITE_UTF8) ==
+               SQLITE_OK;
+    };
+
+    // 1. Exact ID match (indexed O(log N)). Use LIMIT 2 so duplicate IDs fall back to
+    //    loadCatalog(), preserving openCached()'s kInvalidCorpus check on corrupt corpora.
+    {
+        auto stmt = prepare(db, "SELECT row_json FROM catalog_cache WHERE id = ? LIMIT 2");
+        if (!stmt || !bindSv(stmt.get(), 1, id))
+            return std::nullopt;
+        const int rc1 = sqlite3_step(stmt.get());
+        if (rc1 == SQLITE_ROW) {
+            auto row = colString(stmt.get(), 0);
+            if (row.empty())
+                return std::nullopt;
+            const int rc2 = sqlite3_step(stmt.get());
+            if (rc2 != SQLITE_DONE)
+                return std::nullopt;
+            return CatalogRowLookup{CatalogRowStatus::Found, std::move(row)};
+        }
+        if (rc1 != SQLITE_DONE)
+            return std::nullopt;
+    }
+
+    // 2. Hash prefix match (indexed range scan on lowercase hex hash, plus empty-hash fallback).
+    std::string prefixRow;
+    if (allowHashPrefix && !id.empty() &&
+        id.find_first_not_of("0123456789abcdef") == std::string_view::npos) {
+        std::string upper(id);
+        upper.back() = static_cast<char>(upper.back() + 1);
+        std::size_t hits = 0;
+        auto scanPrefix = [&](const char* sql) -> bool {
+            auto stmt = prepare(db, sql);
+            if (!stmt || !bindSv(stmt.get(), 1, id) || !bindSv(stmt.get(), 2, upper))
+                return false;
+            int rc = SQLITE_OK;
+            while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
+                ++hits;
+                if (hits == 1)
+                    prefixRow = colString(stmt.get(), 0);
+                if (hits >= 2)
+                    return true;
+            }
+            return rc == SQLITE_DONE;
+        };
+        if (!scanPrefix("SELECT row_json FROM catalog_cache WHERE hash >= ? AND hash < ? LIMIT 2"))
+            return std::nullopt;
+        if (hits < 2 && !scanPrefix("SELECT row_json FROM catalog_cache WHERE hash = '' AND id >= "
+                                    "? AND id < ? LIMIT 2"))
+            return std::nullopt;
+        if (hits >= 2)
+            return CatalogRowLookup{CatalogRowStatus::Ambiguous, {}};
+        if (hits == 1) {
+            if (prefixRow.empty())
+                return std::nullopt;
+            return CatalogRowLookup{CatalogRowStatus::Found, std::move(prefixRow)};
+        }
+    }
+
+    // 3. Normalized DOI / arXiv / ISBN match, preferring rows with full_text = 1 then lowest seq.
+    if (!doiNorm.empty() || !arxivNorm.empty() || !isbnNorm.empty()) {
+        auto queryId = [&](const char* sql, std::string_view val, std::string& bestRow,
+                           bool& bestHasText, sqlite3_int64& bestSeq) -> bool {
+            if (val.empty())
+                return true;
+            auto stmt = prepare(db, sql);
+            if (!stmt || !bindSv(stmt.get(), 1, val))
+                return false;
+            const int rc = sqlite3_step(stmt.get());
+            if (rc == SQLITE_ROW) {
+                auto row = colString(stmt.get(), 0);
+                const bool ft = sqlite3_column_int(stmt.get(), 1) != 0;
+                const sqlite3_int64 seq = sqlite3_column_int64(stmt.get(), 2);
+                if (row.empty())
+                    return false;
+                if (bestRow.empty() || (ft && !bestHasText) ||
+                    (ft == bestHasText && seq < bestSeq)) {
+                    bestRow = std::move(row);
+                    bestHasText = ft;
+                    bestSeq = seq;
+                }
+                return true;
+            }
+            return rc == SQLITE_DONE;
+        };
+        std::string bestRow;
+        bool bestHasText = false;
+        sqlite3_int64 bestSeq = std::numeric_limits<sqlite3_int64>::max();
+        if (!queryId("SELECT row_json, full_text, seq FROM catalog_cache WHERE doi_norm = ? "
+                     "ORDER BY full_text DESC, seq ASC LIMIT 1",
+                     doiNorm, bestRow, bestHasText, bestSeq) ||
+            !queryId("SELECT row_json, full_text, seq FROM catalog_cache WHERE arxiv_norm = ? "
+                     "ORDER BY full_text DESC, seq ASC LIMIT 1",
+                     arxivNorm, bestRow, bestHasText, bestSeq) ||
+            !queryId("SELECT row_json, full_text, seq FROM catalog_cache WHERE isbn_norm = ? "
+                     "ORDER BY full_text DESC, seq ASC LIMIT 1",
+                     isbnNorm, bestRow, bestHasText, bestSeq))
+            return std::nullopt;
+        if (!bestRow.empty())
+            return CatalogRowLookup{CatalogRowStatus::Found, std::move(bestRow)};
+    }
+
+    return CatalogRowLookup{CatalogRowStatus::NotFound, {}};
 }
 
 void syncCatalogCache(const fs::path& root, const platform::FileStamp& readStamp,
                       std::span<const CachedPaper> papers, std::size_t damaged,
-                      std::span<const std::string> summaries) {
+                      std::span<const std::string> summaries,
+                      std::span<const std::string> rawRows) {
     try {
         const auto manifest = root / "corpus.json";
         if (platform::fileStamp(manifest) != readStamp)
@@ -803,30 +956,47 @@ void syncCatalogCache(const fs::path& root, const platform::FileStamp& readStamp
             static_cast<void>(sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr));
             return;
         }
-        // Upgrade older catalog_cache tables that lacked summary_json or title_folded.
-        const bool addedSummaryCol =
-            sqlite3_exec(db,
-                         "ALTER TABLE catalog_cache ADD COLUMN summary_json TEXT NOT NULL "
-                         "DEFAULT ''",
-                         nullptr, nullptr, nullptr) == SQLITE_OK;
-        const bool addedFoldedCol =
-            sqlite3_exec(db,
-                         "ALTER TABLE catalog_cache ADD COLUMN title_folded TEXT NOT NULL "
-                         "DEFAULT ''",
-                         nullptr, nullptr, nullptr) == SQLITE_OK;
+        // Upgrade older catalog_cache tables that lacked newer columns.
+        bool upgraded = false;
+        for (const char* colSql : {
+                 "ALTER TABLE catalog_cache ADD COLUMN summary_json TEXT NOT NULL DEFAULT ''",
+                 "ALTER TABLE catalog_cache ADD COLUMN title_folded TEXT NOT NULL DEFAULT ''",
+                 "ALTER TABLE catalog_cache ADD COLUMN row_json TEXT NOT NULL DEFAULT ''",
+                 "ALTER TABLE catalog_cache ADD COLUMN doi_norm TEXT NOT NULL DEFAULT ''",
+                 "ALTER TABLE catalog_cache ADD COLUMN arxiv_norm TEXT NOT NULL DEFAULT ''",
+                 "ALTER TABLE catalog_cache ADD COLUMN isbn_norm TEXT NOT NULL DEFAULT ''",
+             }) {
+            if (sqlite3_exec(db, colSql, nullptr, nullptr, nullptr) == SQLITE_OK)
+                upgraded = true;
+        }
+        if (sqlite3_exec(
+                db,
+                "CREATE INDEX IF NOT EXISTS idx_catalog_id ON catalog_cache(id);"
+                "CREATE INDEX IF NOT EXISTS idx_catalog_hash ON catalog_cache(hash);"
+                "CREATE INDEX IF NOT EXISTS idx_catalog_doi ON catalog_cache(doi_norm);"
+                "CREATE INDEX IF NOT EXISTS idx_catalog_arxiv ON catalog_cache(arxiv_norm);"
+                "CREATE INDEX IF NOT EXISTS idx_catalog_isbn ON catalog_cache(isbn_norm);",
+                nullptr, nullptr, nullptr) != SQLITE_OK) {
+            static_cast<void>(sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr));
+            return;
+        }
         // Track schema version via PRAGMA user_version so punctuation-only titles (whose folded
         // form is legitimately empty) do not trigger repeated rebuilds.
-        constexpr sqlite3_int64 kCatalogCacheVersion = 2;
+        constexpr sqlite3_int64 kCatalogCacheVersion = 3;
         sqlite3_int64 currentVer = 0;
         if (auto verStmt = prepare(db, "PRAGMA user_version");
             verStmt && sqlite3_step(verStmt.get()) == SQLITE_ROW)
             currentVer = sqlite3_column_int64(verStmt.get(), 0);
-        bool needsRefresh =
-            addedSummaryCol || addedFoldedCol || currentVer < kCatalogCacheVersion;
+        bool needsRefresh = upgraded || currentVer < kCatalogCacheVersion;
         if (!needsRefresh && !summaries.empty()) {
             auto emptyCheck =
                 prepare(db, "SELECT 1 FROM catalog_cache WHERE summary_json = '' LIMIT 1");
             if (!emptyCheck || sqlite3_step(emptyCheck.get()) == SQLITE_ROW)
+                needsRefresh = true;
+        }
+        if (!needsRefresh && !rawRows.empty()) {
+            auto emptyRow = prepare(db, "SELECT 1 FROM catalog_cache WHERE row_json = '' LIMIT 1");
+            if (!emptyRow || sqlite3_step(emptyRow.get()) == SQLITE_ROW)
                 needsRefresh = true;
         }
         if (!needsRefresh && catalogMetaMatches(db, readStamp, nullptr)) {
@@ -841,8 +1011,9 @@ void syncCatalogCache(const fs::path& root, const platform::FileStamp& readStamp
         auto ins = prepare(
             db,
             "INSERT INTO catalog_cache(seq, id, title, doi, arxiv_id, isbn, year, venue, url, "
-            "hash, full_text, pdf, yams, authors_json, abstract_text, summary_json, title_folded) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+            "hash, full_text, pdf, yams, authors_json, abstract_text, summary_json, title_folded, "
+            "row_json, doi_norm, arxiv_norm, isbn_norm) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
         if (!ins) {
             static_cast<void>(sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr));
             return;
@@ -876,8 +1047,13 @@ void syncCatalogCache(const fs::path& root, const platform::FileStamp& readStamp
             }
             const std::string_view summary =
                 idx < summaries.size() ? std::string_view(summaries[idx]) : std::string_view{};
+            const std::string_view rawRow =
+                idx < rawRows.size() ? std::string_view(rawRows[idx]) : std::string_view{};
             const auto foldedTitle =
                 p.titleFolded.empty() ? foldedTitleWords(p.title) : p.titleFolded;
+            const auto doiNorm = p.doi.empty() ? std::string{} : normalizedDoi(p.doi);
+            const auto arxivNorm = p.arxivId.empty() ? std::string{} : arxivId(p.arxivId);
+            const auto isbnNorm = p.isbn.empty() ? std::string{} : canonicalIsbn(p.isbn);
             if (sqlite3_reset(ins.get()) != SQLITE_OK ||
                 sqlite3_bind_int64(ins.get(), 1, seq++) != SQLITE_OK ||
                 !bindCol(ins.get(), 2, p.id) || !bindCol(ins.get(), 3, p.title) ||
@@ -890,6 +1066,8 @@ void syncCatalogCache(const fs::path& root, const platform::FileStamp& readStamp
                 sqlite3_bind_int(ins.get(), 13, p.yams ? 1 : 0) != SQLITE_OK ||
                 !bindCol(ins.get(), 14, authorsPacked) || !bindCol(ins.get(), 15, p.abstractText) ||
                 !bindCol(ins.get(), 16, summary) || !bindCol(ins.get(), 17, foldedTitle) ||
+                !bindCol(ins.get(), 18, rawRow) || !bindCol(ins.get(), 19, doiNorm) ||
+                !bindCol(ins.get(), 20, arxivNorm) || !bindCol(ins.get(), 21, isbnNorm) ||
                 sqlite3_step(ins.get()) != SQLITE_DONE) {
                 static_cast<void>(sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr));
                 return;
@@ -917,7 +1095,10 @@ void syncCatalogCache(const fs::path& root, const platform::FileStamp& readStamp
             static_cast<void>(sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr));
             return;
         }
-        static_cast<void>(sqlite3_exec(db, "PRAGMA user_version = 2", nullptr, nullptr, nullptr));
+        if (sqlite3_exec(db, "PRAGMA user_version = 3", nullptr, nullptr, nullptr) != SQLITE_OK) {
+            static_cast<void>(sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr));
+            return;
+        }
         static_cast<void>(sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr));
     } catch (...) {
     }

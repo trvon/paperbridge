@@ -701,6 +701,110 @@ class OfflineResilience(unittest.TestCase):
             self.assertEqual(rep["repair"]["recovered"], 0)
             self.assertEqual(rep["repair"]["failed"], 1)
 
+    def test_search_year_author_sort_and_corpus_stats(self):
+        id_old, _ = self.add_pdf(
+            "old.pdf",
+            ["Lattice cryptography foundations and algorithms."],
+            {
+                "title": "Lattice Foundations",
+                "authors": ["Alice Cipher"],
+                "year": 2018,
+                "venue": "CryptoConf",
+                "doi": "10.1234/lattice-2018",
+            },
+        )
+        id_new, _ = self.add_pdf(
+            "new.pdf",
+            ["Lattice cryptography post-quantum deployments."],
+            {
+                "title": "Lattice Deployments",
+                "authors": ["Bob Quantum"],
+                "year": 2025,
+                "venue": "CryptoConf",
+                "doi": "10.1234/lattice-2025",
+            },
+        )
+        self.call("papers", "reindex")
+
+        # --year single + range + invalid range
+        only_2025 = self.call(
+            "papers", "search", "lattice", "--sources", "paperseed", "--year", "2025"
+        )
+        self.assertEqual(
+            [h["hit_id"] for h in only_2025["hits"]], [f"paperseed:{id_new}"]
+        )
+        by_author = self.call(
+            "papers",
+            "search",
+            "lattice",
+            "--sources",
+            "paperseed",
+            "--author",
+            "alice",
+        )
+        self.assertEqual(
+            [h["hit_id"] for h in by_author["hits"]], [f"paperseed:{id_old}"]
+        )
+        desc = self.call(
+            "papers",
+            "search",
+            "lattice",
+            "--sources",
+            "paperseed",
+            "--year",
+            "2015-2026",
+            "--sort",
+            "year-desc",
+        )
+        self.assertEqual(
+            [h["hit_id"] for h in desc["hits"]],
+            [f"paperseed:{id_new}", f"paperseed:{id_old}"],
+        )
+        asc = self.call(
+            "papers",
+            "search",
+            "lattice",
+            "--sources",
+            "paperseed",
+            "--sort",
+            "year-asc",
+        )
+        self.assertEqual(
+            [h["hit_id"] for h in asc["hits"]],
+            [f"paperseed:{id_old}", f"paperseed:{id_new}"],
+        )
+        bad_year = self.call(
+            "papers",
+            "search",
+            "lattice",
+            "--sources",
+            "paperseed",
+            "--year",
+            "2026-2020",
+            code=2,
+        )
+        self.assertEqual(bad_year["error"], "usage")
+        bad_scope = self.call(
+            "papers",
+            "search",
+            "lattice",
+            "--sources",
+            "arxiv",
+            "--year",
+            "2025",
+            code=2,
+        )
+        self.assertEqual(bad_scope["error"], "usage")
+
+        # papers stats reports coverage, year histogram, top venues, and storage bytes
+        st = self.call("papers", "stats")
+        self.assertEqual(st["papers"], 2)
+        self.assertEqual(st["with_pdf"], 2)
+        self.assertEqual(st["with_doi"], 2)
+        self.assertEqual(st["years"], {"2018": 1, "2025": 1})
+        self.assertEqual(st["top_venues"], [{"venue": "CryptoConf", "count": 2}])
+        self.assertGreater(st["storage_bytes"]["total"], 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2 if os.environ.get("VERBOSE") else 1)

@@ -56,5 +56,7 @@ struct QuoteRequest {
 [[nodiscard]] Outcome<nlohmann::json> enrichCorpus(const LocalPolicy& policy, std::size_t limit,
                                                    bool dryRun, std::size_t concurrency = 4,
                                                    std::stop_token stop = {});
+// Computes corpus coverage, year distribution, top venues, and on-disk storage footprint.
+[[nodiscard]] Outcome<nlohmann::json> corpusStats(const std::filesystem::path& root);
 
 } // namespace paperbridge

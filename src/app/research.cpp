@@ -1,5 +1,6 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <future>
 #include <map>
@@ -297,6 +298,18 @@ Outcome<Json> openLocal(const LocalPolicy& policy, const OpenRequest& request) t
     auto plan = planOpen(request, LocalPolicy::available);
     if (!plan)
         return std::unexpected(explain(plan.error()));
+    if (auto row = readCachedCatalogRow(policy.corpus, plan->id)) {
+        if (row->status == CatalogRowStatus::Found) {
+            auto parsed = Json::parse(row->rowJson, nullptr, false);
+            if (!parsed.is_discarded() && parsed.is_object()) {
+                Json single = Json::array();
+                single.push_back(std::move(parsed));
+                return openCached(policy.corpus, std::move(*plan), request, single);
+            }
+        } else if (row->status == CatalogRowStatus::NotFound) {
+            return openCached(policy.corpus, std::move(*plan), request, Json::array());
+        }
+    }
     auto catalog = loadCatalog(policy.corpus);
     if (!catalog)
         return std::unexpected(catalog.error());
@@ -390,12 +403,16 @@ std::string plainAbstract(std::string_view text) {
 } // namespace
 
 Outcome<std::vector<CachedPaper>> cachedPapers(const fs::path& root, std::stop_token stop,
-                                               bool abstracts) {
+                                               bool abstracts, std::size_t* damagedOut) {
     std::vector<CachedPaper> papers;
     if (!fs::exists(root / "corpus.json")) {
+        if (damagedOut)
+            *damagedOut = 0;
         return papers;
     }
-    if (auto cached = readCachedCatalogPapers(root, stop, abstracts); cached) {
+    if (auto cached = readCachedCatalogPapers(
+            root, stop, abstracts, 0, std::numeric_limits<std::size_t>::max(), nullptr, damagedOut);
+        cached) {
         return std::move(*cached);
     }
     const auto readStamp = platform::fileStamp(root / "corpus.json");
@@ -404,10 +421,14 @@ Outcome<std::vector<CachedPaper>> cachedPapers(const fs::path& root, std::stop_t
     if (!loaded) {
         return std::unexpected(loaded.error());
     }
+    if (damagedOut)
+        *damagedOut = damaged;
     const auto& catalog = *loaded;
     papers.reserve(catalog->size());
     std::vector<std::string> summaries;
     summaries.reserve(catalog->size());
+    std::vector<std::string> rawRows;
+    rawRows.reserve(catalog->size());
     for (const auto& entry : *catalog) {
         if (stop.stop_requested())
             return std::unexpected(kCancelled);
@@ -444,9 +465,10 @@ Outcome<std::vector<CachedPaper>> cachedPapers(const fs::path& root, std::stop_t
         }
         summaries.push_back(
             paperSummary(root, entry).dump(-1, ' ', false, Json::error_handler_t::replace));
+        rawRows.push_back(entry.dump(-1, ' ', false, Json::error_handler_t::replace));
     }
     if (readStamp && settled(*readStamp))
-        syncCatalogCache(root, *readStamp, papers, damaged, summaries);
+        syncCatalogCache(root, *readStamp, papers, damaged, summaries, rawRows);
     if (!abstracts) {
         for (auto& row : papers)
             row.abstractText.clear();
@@ -839,13 +861,19 @@ std::string extractBodySnippet(const fs::path& root, const CachedPaper& paper,
                 ++i;
             } else {
                 std::size_t seqLen = 0;
-                if ((b & 0xE0) == 0xC0)
+                if (b >= 0xC2 && b <= 0xDF)
                     seqLen = 2;
-                else if ((b & 0xF0) == 0xE0)
+                else if (b >= 0xE0 && b <= 0xEF)
                     seqLen = 3;
-                else if ((b & 0xF8) == 0xF0)
+                else if (b >= 0xF0 && b <= 0xF4)
                     seqLen = 4;
                 bool valid = seqLen >= 2 && i + seqLen <= src.size();
+                if (valid) {
+                    const auto b1 = static_cast<unsigned char>(src[i + 1]);
+                    if ((b == 0xE0 && b1 < 0xA0) || (b == 0xED && b1 >= 0xA0) ||
+                        (b == 0xF0 && b1 < 0x90) || (b == 0xF4 && b1 >= 0x90))
+                        valid = false;
+                }
                 for (std::size_t k = 1; valid && k < seqLen; ++k)
                     if ((static_cast<unsigned char>(src[i + k]) & 0xC0) != 0x80)
                         valid = false;
@@ -1139,12 +1167,62 @@ Outcome<Json> federatedSearch(const LocalPolicy& policy, const SearchRequest& re
     std::vector<Work> ranked;
     for (auto& [key, work] : pool)
         ranked.push_back(std::move(work));
-    std::ranges::sort(ranked, {}, [](const Work& work) {
-        const bool readyWorkspace =
-            work.hit.at("source") == "research" && work.hit.at("access").at("full_text") == true;
-        return std::tuple{-work.score, !work.local, !readyWorkspace,
-                          std::string_view(work.hit.at("hit_id").get_ref<const std::string&>())};
-    });
+    auto hitYear = [](const Json& h) -> int {
+        if (!h.contains("year"))
+            return 0;
+        const auto& yv = h.at("year");
+        if (yv.is_number_integer()) {
+            const int y = yv.get<int>();
+            return (y >= 1000 && y <= 2999) ? y : 0;
+        }
+        if (yv.is_string()) {
+            const auto& s = yv.get_ref<const std::string&>();
+            int y = 0;
+            if (s.size() >= 4 && std::from_chars(s.data(), s.data() + 4, y).ec == std::errc{} &&
+                y >= 1000 && y <= 2999)
+                return y;
+        }
+        return 0;
+    };
+    if (request.yearMin > 0 || request.yearMax > 0) {
+        std::erase_if(ranked, [&](const Work& work) {
+            const int y = hitYear(work.hit);
+            return y == 0 || (request.yearMin > 0 && y < request.yearMin) ||
+                   (request.yearMax > 0 && y > request.yearMax);
+        });
+    }
+    if (!request.authorFilter.empty()) {
+        const auto needle = foldedTitleWords(request.authorFilter);
+        std::erase_if(ranked, [&](const Work& work) {
+            if (needle.empty())
+                return true;
+            if (!work.hit.contains("authors") || !work.hit.at("authors").is_array())
+                return true;
+            for (const auto& a : work.hit.at("authors"))
+                if (a.is_string() && foldedTitleWords(a.get_ref<const std::string&>()).contains(needle))
+                    return false;
+            return true;
+        });
+    }
+    if (request.sortBy == "year-desc") {
+        std::ranges::sort(ranked, {}, [&](const Work& work) {
+            return std::tuple{-hitYear(work.hit), -work.score, !work.local,
+                              std::string_view(work.hit.at("hit_id").get_ref<const std::string&>())};
+        });
+    } else if (request.sortBy == "year-asc") {
+        std::ranges::sort(ranked, {}, [&](const Work& work) {
+            const int y = hitYear(work.hit);
+            return std::tuple{y == 0 ? 1 : 0, y, -work.score, !work.local,
+                              std::string_view(work.hit.at("hit_id").get_ref<const std::string&>())};
+        });
+    } else {
+        std::ranges::sort(ranked, {}, [](const Work& work) {
+            const bool readyWorkspace =
+                work.hit.at("source") == "research" && work.hit.at("access").at("full_text") == true;
+            return std::tuple{-work.score, !work.local, !readyWorkspace,
+                              std::string_view(work.hit.at("hit_id").get_ref<const std::string&>())};
+        });
+    }
     Json hits = Json::array();
     auto index = request.offset;
     while (index < ranked.size() && hits.size() < request.limit) {

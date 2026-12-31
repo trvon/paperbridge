@@ -22,6 +22,13 @@ struct CatalogStats {
     std::size_t damaged = 0;
 };
 
+enum class CatalogRowStatus { Found, NotFound, Ambiguous };
+
+struct CatalogRowLookup {
+    CatalogRowStatus status = CatalogRowStatus::NotFound;
+    std::string rowJson;
+};
+
 [[nodiscard]] std::string contentHash(std::string_view bytes);
 [[nodiscard]] Outcome<std::string> loadFile(const std::filesystem::path& file);
 [[nodiscard]] Outcome<std::string> loadPdf(const std::filesystem::path& root, std::string_view id,
@@ -57,11 +64,16 @@ readCachedCatalogPapers(const std::filesystem::path& root, std::stop_token stop 
                         bool abstracts = false, std::size_t offset = 0,
                         std::size_t limit = std::numeric_limits<std::size_t>::max(),
                         std::size_t* totalOut = nullptr, std::size_t* damagedOut = nullptr);
+[[nodiscard]] std::optional<CatalogRowLookup>
+readCachedCatalogRow(const std::filesystem::path& root, std::string_view id,
+                     bool allowHashPrefix = false, std::string_view doiNorm = {},
+                     std::string_view arxivNorm = {}, std::string_view isbnNorm = {});
 // Best-effort sync of the SQLite catalog mirror when paperbridge-fts.sqlite3 already exists.
 // readStamp must be captured before reading corpus.json so concurrent writes cannot stamp stale
 // rows with a newer FileStamp.
 void syncCatalogCache(const std::filesystem::path& root, const platform::FileStamp& readStamp,
                       std::span<const CachedPaper> papers, std::size_t damaged,
-                      std::span<const std::string> summaries = {});
+                      std::span<const std::string> summaries = {},
+                      std::span<const std::string> rawRows = {});
 
 } // namespace paperbridge
