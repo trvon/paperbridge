@@ -515,6 +515,156 @@ class OfflineResilience(unittest.TestCase):
         )
         self.assertEqual(ok["hits"], [])
 
+    def test_incremental_grimmory_export_and_seed_refs_and_enrich(self):
+        # 1. Incremental Grimmory export skips already-exported [<id>].pdf files
+        id_a, _ = self.add_pdf(
+            "ref_seed.pdf",
+            [
+                "Main body about offline research archives.",
+                "References\n[1] arXiv:2401.12345v2\n[2] 10.1234/ref-target-1\n",
+            ],
+            {
+                "title": "Recovered paper 000000000000",
+                "doi": "10.1234/incomplete-paper",
+            },
+        )
+        export_dir = self.home / "grimmory-inc"
+        first = self.call(
+            "papers",
+            "export",
+            "--format",
+            "grimmory",
+            "--out",
+            str(export_dir),
+            "--incremental",
+        )
+        self.assertEqual(first["exported"], 1)
+        self.assertEqual(first["skipped"], 0)
+        second = self.call(
+            "papers",
+            "export",
+            "--format",
+            "grimmory",
+            "--out",
+            str(export_dir),
+            "--incremental",
+        )
+        self.assertEqual(second["exported"], 0)
+        self.assertEqual(second["skipped"], 1)
+
+        # 2. Offline seed-refs extracts arXiv + DOI from local PDF references and queues them
+        seeded = self.call(
+            "papers",
+            "seed-refs",
+            id_a,
+            "--limit",
+            "10",
+            PAPERBRIDGE_OFFLINE="1",
+        )
+        self.assertGreaterEqual(seeded["candidates_found"], 2)
+        self.assertEqual(seeded["queued"], 2)
+        status = self.call("papers", "mirror", "status")
+        self.assertEqual(status["pending"], 2)
+
+        # 3. papers enrich refused offline; succeeds with dry-run and real merge against fixture
+        off_err = self.call("papers", "enrich", code=1, PAPERBRIDGE_OFFLINE="1")
+        self.assertEqual(off_err["error"], "provider_disabled")
+
+        class CrossrefHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if "/crossref/works/" in self.path:
+                    payload = json.dumps(
+                        {
+                            "status": "ok",
+                            "message": {
+                                "DOI": "10.1234/incomplete-paper",
+                                "title": ["Enriched Real Title"],
+                                "author": [{"given": "Ada", "family": "Lovelace"}],
+                                "container-title": ["Journal of Archives"],
+                                "issued": {"date-parts": [[2025]]},
+                            },
+                        }
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                else:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), CrossrefHandler)
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        dry = self.call(
+            "papers",
+            "enrich",
+            "--dry-run",
+            "--limit",
+            "5",
+            PAPERBRIDGE_ALLOW_PROVIDERS="1",
+            PAPERBRIDGE_PROVIDER_FIXTURE_PORT=str(server.server_port),
+        )
+        self.assertEqual(dry["inspected"], 1)
+        self.assertEqual(dry["enriched"], 1)
+        self.assertTrue(dry["dry_run"])
+
+        live = self.call(
+            "papers",
+            "enrich",
+            "--limit",
+            "5",
+            PAPERBRIDGE_ALLOW_PROVIDERS="1",
+            PAPERBRIDGE_PROVIDER_FIXTURE_PORT=str(server.server_port),
+        )
+        self.assertEqual(live["enriched"], 1)
+        self.assertEqual(live["failed"], 0)
+        opened = self.call("papers", "open", id_a, "--want", "metadata")
+        self.assertEqual(opened["metadata"]["title"], "Enriched Real Title")
+        self.assertEqual(opened["metadata"]["authors"], ["Lovelace, Ada"])
+        self.assertEqual(opened["metadata"]["venue"], "Journal of Archives")
+        self.assertEqual(opened["metadata"]["year"], "2025")
+
+    def test_catalog_cache_bracket_author_and_unreadable_orphan_preserved(self):
+        # 1. Author starting with '[' survives SQLite catalog_cache roundtrip without
+        #    being misparsed as JSON array or truncated.
+        key, _ = self.add_pdf(
+            "bracket_author.pdf",
+            ["Unique bracket author resilience corpus test."],
+            {
+                "title": "Bracket Author Paper",
+                "authors": ["[Anonymous]", "Ada Lo"],
+            },
+        )
+        self.call("papers", "reindex")
+        # First search populates catalog_cache; second reads from catalog_cache.
+        first = self.call("papers", "search", "bracket author", "--cache", "only")
+        second = self.call("papers", "search", "bracket author", "--cache", "only")
+        for res in (first, second):
+            self.assertEqual([h["hit_id"] for h in res["hits"]], [f"paperseed:{key}"])
+            self.assertEqual(res["hits"][0]["authors"], ["[Anonymous]", "Ada Lo"])
+
+        # 2. repairCorpus never deletes an unreadable orphan file (distinguishes I/O
+        #    load failure from confirmed non-PDF content).
+        if os.name != "nt" and os.geteuid() != 0:
+            orphan = self.root / "files" / ("a" * 64 + ".pdf")
+            orphan.parent.mkdir(parents=True, exist_ok=True)
+            orphan.write_bytes(b"%PDF-1.4\nplaceholder")
+            os.chmod(orphan, 0)
+            self.addCleanup(lambda: orphan.exists() and os.chmod(orphan, 0o644))
+            rep = self.call("papers", "verify", "--repair")
+            self.assertTrue(orphan.exists())
+            self.assertEqual(rep["repair"]["pruned_invalid"], 0)
+            self.assertEqual(rep["repair"]["recovered"], 0)
+            self.assertEqual(rep["repair"]["failed"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2 if os.environ.get("VERBOSE") else 1)

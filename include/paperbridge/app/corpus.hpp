@@ -2,15 +2,25 @@
 
 #include <paperbridge/app/discovery.hpp>
 #include <paperbridge/app/outcome.hpp>
+#include <paperbridge/app/platform.hpp>
 
 #include <filesystem>
+#include <limits>
+#include <optional>
 #include <span>
+#include <stop_token>
 #include <string_view>
+#include <vector>
 
 namespace paperbridge {
 
 inline constexpr Failure kInvalidCorpus{"invalid_corpus",
                                         "Check --corpus and its corpus.json records."};
+
+struct CatalogStats {
+    std::size_t count = 0;
+    std::size_t damaged = 0;
+};
 
 [[nodiscard]] std::string contentHash(std::string_view bytes);
 [[nodiscard]] Outcome<std::string> loadFile(const std::filesystem::path& file);
@@ -33,5 +43,25 @@ inline constexpr Failure kInvalidCorpus{"invalid_corpus",
 [[nodiscard]] Outcome<void> matchBodies(const std::filesystem::path& root,
                                         const SearchRequest& request,
                                         std::span<CachedPaper> papers);
+
+// Fast FileStamp-validated reads from the SQLite catalog mirror inside paperbridge-fts.sqlite3.
+// Returns std::nullopt on missing index, stale stamp, or unreadable DB (caller falls back to
+// corpus.json).
+[[nodiscard]] std::optional<CatalogStats>
+readCachedCatalogStats(const std::filesystem::path& root);
+[[nodiscard]] std::optional<std::vector<std::string>>
+readCachedCatalogSummaries(const std::filesystem::path& root, std::size_t offset, std::size_t limit,
+                           std::size_t* totalOut = nullptr, std::size_t* damagedOut = nullptr);
+[[nodiscard]] std::optional<std::vector<CachedPaper>>
+readCachedCatalogPapers(const std::filesystem::path& root, std::stop_token stop = {},
+                        bool abstracts = false, std::size_t offset = 0,
+                        std::size_t limit = std::numeric_limits<std::size_t>::max(),
+                        std::size_t* totalOut = nullptr, std::size_t* damagedOut = nullptr);
+// Best-effort sync of the SQLite catalog mirror when paperbridge-fts.sqlite3 already exists.
+// readStamp must be captured before reading corpus.json so concurrent writes cannot stamp stale
+// rows with a newer FileStamp.
+void syncCatalogCache(const std::filesystem::path& root, const platform::FileStamp& readStamp,
+                      std::span<const CachedPaper> papers, std::size_t damaged,
+                      std::span<const std::string> summaries = {});
 
 } // namespace paperbridge

@@ -2,9 +2,11 @@
 #include <nlohmann/json_fwd.hpp>
 #include <filesystem>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <paperbridge/app/outcome.hpp>
+#include <paperbridge/app/policy.hpp>
 
 namespace paperbridge {
 
@@ -42,9 +44,16 @@ struct QuoteRequest {
 // <outDir>/<A-Z|0-9>/<Author> - <Title> [<id>].pdf
 [[nodiscard]] Outcome<nlohmann::json> exportGrimmoryTree(const std::filesystem::path& root,
                                                          const std::filesystem::path& outDir,
-                                                         bool hardlink);
+                                                         bool hardlink, bool incremental = false);
 // Merges usable records and BLAKE3-verified PDFs from srcRoot into dstRoot.
 [[nodiscard]] Outcome<nlohmann::json> mergeCorpus(const std::filesystem::path& dstRoot,
                                                   const std::filesystem::path& srcRoot);
+// Walks citegraph refs + local PDF reference extraction for <id> and queues missing OA papers
+// into mirror-queue.jsonl.
+[[nodiscard]] Outcome<nlohmann::json> seedPaperRefs(const LocalPolicy& policy, std::string_view id,
+                                                    std::size_t limit, std::stop_token stop = {});
+// Backfills missing authors/venue/year/title on stored papers with DOI or arXiv ID via Crossref.
+[[nodiscard]] Outcome<nlohmann::json> enrichCorpus(const LocalPolicy& policy, std::size_t limit,
+                                                   bool dryRun, std::stop_token stop = {});
 
 } // namespace paperbridge
