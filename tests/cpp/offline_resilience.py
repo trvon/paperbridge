@@ -621,6 +621,8 @@ class OfflineResilience(unittest.TestCase):
             "enrich",
             "--limit",
             "5",
+            "--concurrency",
+            "2",
             PAPERBRIDGE_ALLOW_PROVIDERS="1",
             PAPERBRIDGE_PROVIDER_FIXTURE_PORT=str(server.server_port),
         )
@@ -631,6 +633,40 @@ class OfflineResilience(unittest.TestCase):
         self.assertEqual(opened["metadata"]["authors"], ["Lovelace, Ada"])
         self.assertEqual(opened["metadata"]["venue"], "Journal of Archives")
         self.assertEqual(opened["metadata"]["year"], "2025")
+
+        # 4. Offline BibTeX export to --out file + FTS5 --snippets opt-in
+        bib_out = self.home / "exports" / "refs.bib"
+        bib_res = self.call(
+            "papers",
+            "export",
+            "--format",
+            "bibtex",
+            "--out",
+            str(bib_out),
+            PAPERBRIDGE_OFFLINE="1",
+        )
+        self.assertEqual(bib_res["format"], "bibtex")
+        self.assertEqual(bib_res["exported"], 1)
+        bib_text = bib_out.read_text()
+        self.assertTrue(bib_text.lstrip().startswith("@"), bib_text)
+        self.assertIn("Enriched Real Title", bib_text)
+        self.assertIn("10.1234/incomplete-paper", bib_text)
+
+        self.call("papers", "reindex")
+        no_snip = self.call(
+            "papers", "search", "offline research archives", "--cache", "only"
+        )
+        self.assertNotIn("snippet", no_snip["hits"][0])
+        with_snip = self.call(
+            "papers",
+            "search",
+            "offline research archives",
+            "--cache",
+            "only",
+            "--snippets",
+        )
+        self.assertIn("snippet", with_snip["hits"][0])
+        self.assertIn("«", with_snip["hits"][0]["snippet"])
 
     def test_catalog_cache_bracket_author_and_unreadable_orphan_preserved(self):
         # 1. Author starting with '[' survives SQLite catalog_cache roundtrip without

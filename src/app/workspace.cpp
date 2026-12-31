@@ -1,10 +1,12 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
 #include <ranges>
+#include <thread>
 #include <paperbridge/app/corpus.hpp>
 #include <paperbridge/app/research.hpp>
 #include <paperbridge/app/yams.hpp>
@@ -177,25 +179,77 @@ Outcome<Workspace> searchYams(const SearchRequest& request) {
     for (auto& row : *rows)
         if (auto paper = paperOf(row.path); !paper.empty())
             papers[std::move(paper)].push_back(std::move(row));
-    Workspace result;
+    struct PaperTask {
+        std::string name;
+        std::vector<Fragment> found;
+        std::string hash;
+        std::string title;
+        std::string text;
+        bool pdf = false;
+        std::optional<Failure> error;
+    };
+    std::vector<PaperTask> tasks;
+    tasks.reserve(papers.size());
     for (auto& [name, found] : papers) {
         arrange(found);
-        // Its best readable part, or its best part if YAMS has lost them all.
-        std::string text;
-        const Fragment* best = &found.front();
-        for (const auto& one : found | std::views::take(3)) {
-            auto read = yams.text(one.hash);
-            if (!read)
-                return std::unexpected(read.error());
-            if (read->empty())
-                continue;
-            text = std::move(*read), best = &one;
-            break;
-        }
-        auto title = titleOf(text, best->path);
-        result.try_emplace(best->hash, std::move(title), std::move(text),
-                           best->path.ends_with(".pdf"));
+        tasks.push_back({name, std::move(found), {}, {}, {}, false, std::nullopt});
     }
+
+    const std::size_t workerCount =
+        std::min<std::size_t>(tasks.size(), std::max<std::size_t>(1, std::min<std::size_t>(
+                                                                         std::thread::hardware_concurrency(), 4)));
+    std::atomic<std::size_t> cursor{0};
+    std::atomic<bool> failed{false};
+    auto worker = [&] {
+        try {
+            while (!failed.load(std::memory_order_relaxed)) {
+                const auto idx = cursor.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= tasks.size())
+                    break;
+                auto& task = tasks[idx];
+                const Yams workerYams{request.stop, yamsDeadline(request.deadline)};
+                std::string text;
+                const Fragment* best = &task.found.front();
+                for (const auto& one : task.found | std::views::take(3)) {
+                    auto read = workerYams.text(one.hash);
+                    if (!read) {
+                        task.error = read.error();
+                        failed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    if (read->empty())
+                        continue;
+                    text = std::move(*read), best = &one;
+                    break;
+                }
+                task.hash = best->hash;
+                task.title = titleOf(text, best->path);
+                task.text = std::move(text);
+                task.pdf = best->path.ends_with(".pdf");
+            }
+        } catch (...) {
+            failed.store(true, std::memory_order_relaxed);
+        }
+    };
+    if (workerCount <= 1) {
+        worker();
+    } else {
+        std::vector<std::jthread> pool;
+        pool.reserve(workerCount);
+        for (std::size_t i = 0; i < workerCount; ++i)
+            pool.emplace_back(worker);
+    }
+
+    Workspace result;
+    for (auto& task : tasks) {
+        if (task.error)
+            return std::unexpected(*task.error);
+        if (!task.hash.empty())
+            result.try_emplace(std::move(task.hash), std::move(task.title), std::move(task.text),
+                               task.pdf);
+    }
+    if (failed.load(std::memory_order_relaxed))
+        return std::unexpected(Failure{"yams_not_ready", "YAMS workspace search failed."});
     return result;
 }
 

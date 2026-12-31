@@ -501,6 +501,8 @@ Json searchResponse(const SearchRequest& request, const SearchPage& page, Search
             row["year"] = paper.year;
         if (!paper.venue.empty())
             row["venue"] = paper.venue;
+        if (request.snippets && !paper.bodySnippet.empty())
+            row["snippet"] = paper.bodySnippet;
         if (detail.full) {
             row["cache"] = cacheSummary(paper);
             if (!paper.doi.empty())
@@ -648,28 +650,28 @@ void finishPage(Json& page, SearchDetail detail) {
 }
 
 namespace {
-// Hybrid FTS5 + YAMS semantic Reciprocal Rank Fusion (RRF) for local/offline search when
-// paperseed_yams_enabled is true and the yams binary is installed.
-void applyYamsHybridRrf(const SearchRequest& request, std::vector<CachedPaper>& papers) {
-    if (papers.empty() || request.query.empty() ||
-        std::getenv("PAPERBRIDGE_PROVIDER_FIXTURE_PORT") != nullptr)
-        return;
+// Query YAMS semantic search and return paperseed_id -> 1-based rank map (empty if disabled or
+// unavailable). Designed to run concurrently with SQLite catalog/FTS5 reads.
+std::unordered_map<std::string, std::size_t> fetchYamsRanks(SearchRequest request) {
+    std::unordered_map<std::string, std::size_t> yamsRankById;
+    if (request.query.empty() || std::getenv("PAPERBRIDGE_PROVIDER_FIXTURE_PORT") != nullptr)
+        return yamsRankById;
     const auto* setting = findSetting("paperseed_yams_enabled");
     if (!setting)
-        return;
+        return yamsRankById;
     const auto enabled = readSetting(*setting);
     if (!enabled || !enabled->value || *enabled->value != "true" || !Yams::installed())
-        return;
+        return yamsRankById;
     const auto now = std::chrono::steady_clock::now();
     if (request.stop.stop_requested() || now >= request.deadline)
-        return;
+        return yamsRankById;
     const Yams yams{request.stop, std::min(request.deadline, now + std::chrono::seconds(2))};
     auto out = yams({"search", "--limit", "20", "--json", "--", request.query});
     if (!out)
-        return;
+        return yamsRankById;
     const auto parsed = Json::parse(*out, nullptr, false);
     if (parsed.is_discarded())
-        return;
+        return yamsRankById;
     const Json* list = nullptr;
     if (parsed.is_array())
         list = &parsed;
@@ -678,9 +680,8 @@ void applyYamsHybridRrf(const SearchRequest& request, std::vector<CachedPaper>& 
     else if (parsed.is_object() && parsed.contains("hits") && parsed.at("hits").is_array())
         list = &parsed.at("hits");
     if (!list || list->empty())
-        return;
+        return yamsRankById;
 
-    std::unordered_map<std::string, std::size_t> yamsRankById;
     std::size_t rank = 0;
     for (const auto& item : *list) {
         if (!item.is_object())
@@ -707,7 +708,13 @@ void applyYamsHybridRrf(const SearchRequest& request, std::vector<CachedPaper>& 
             yamsRankById.try_emplace(paperId.substr(0, 12), rank);
         }
     }
-    if (yamsRankById.empty())
+    return yamsRankById;
+}
+
+// Hybrid FTS5 + YAMS semantic Reciprocal Rank Fusion (RRF) for local/offline search.
+void applyYamsHybridRrf(const std::unordered_map<std::string, std::size_t>& yamsRankById,
+                        std::vector<CachedPaper>& papers) {
+    if (papers.empty() || yamsRankById.empty())
         return;
 
     // Collect FTS5 rank order for RRF fusion.
@@ -739,10 +746,150 @@ void applyYamsHybridRrf(const SearchRequest& request, std::vector<CachedPaper>& 
 }
 } // namespace
 
+// Extract a compact, UTF-8-safe single-line snippet around the first query-term hit in a
+// stored paper's full text (O(page.limit) on-demand, works with contentless FTS5 tables).
+std::string extractBodySnippet(const fs::path& root, const CachedPaper& paper,
+                               std::string_view query) {
+    if (!paper.fullText || paper.hash.size() != 64)
+        return {};
+    auto body = loadText(root, paper.id, paper.hash);
+    if (!body || body->empty())
+        return {};
+
+    // Collect lowercase ASCII/UTF-8 query tokens (>= 2 bytes) for case-insensitive matching.
+    auto toLowerAscii = [](std::string_view s) {
+        std::string out(s.size(), '\0');
+        for (std::size_t i = 0; i < s.size(); ++i) {
+            const auto c = static_cast<unsigned char>(s[i]);
+            out[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : s[i];
+        }
+        return out;
+    };
+    const auto qFolded = foldedTitleWords(query);
+    std::vector<std::string> terms;
+    for (std::size_t pos = 0; pos < qFolded.size();) {
+        const auto end = qFolded.find(' ', pos);
+        const auto len = end == std::string::npos ? qFolded.size() - pos : end - pos;
+        if (len >= 2)
+            terms.emplace_back(qFolded.data() + pos, len);
+        if (end == std::string::npos)
+            break;
+        pos = end + 1;
+    }
+    if (terms.empty() && !qFolded.empty())
+        terms.push_back(qFolded);
+    if (terms.empty())
+        return {};
+
+    // Scan at most the first 256 KiB of text to keep snippet extraction sub-millisecond.
+    const std::string_view view(body->data(), std::min<std::size_t>(body->size(), 262144));
+    const auto lowered = toLowerAscii(view);
+
+    std::size_t bestPos = std::string::npos;
+    std::size_t bestLen = 0;
+    // Prefer the full phrase if present, otherwise the earliest matching term.
+    if (const auto phrasePos = lowered.find(qFolded); phrasePos != std::string::npos) {
+        bestPos = phrasePos;
+        bestLen = qFolded.size();
+    } else {
+        for (const auto& term : terms) {
+            if (const auto p = lowered.find(term); p != std::string::npos && p < bestPos) {
+                bestPos = p;
+                bestLen = term.size();
+            }
+        }
+    }
+    if (bestPos == std::string::npos)
+        return {};
+
+    // Snap slice boundaries to UTF-8 codepoint starts.
+    auto snapStart = [&](std::size_t idx) {
+        while (idx > 0 && idx < view.size() &&
+               (static_cast<unsigned char>(view[idx]) & 0xC0) == 0x80)
+            --idx;
+        return idx;
+    };
+    auto snapEnd = [&](std::size_t idx) {
+        while (idx < view.size() && (static_cast<unsigned char>(view[idx]) & 0xC0) == 0x80)
+            ++idx;
+        return idx;
+    };
+
+    constexpr std::size_t kContext = 80;
+    const std::size_t winStart = snapStart(bestPos > kContext ? bestPos - kContext : 0);
+    const std::size_t matchEnd = std::min(view.size(), bestPos + bestLen);
+    const std::size_t winEnd = snapEnd(std::min(view.size(), matchEnd + kContext));
+
+    // Sanitize bytes to valid UTF-8 and collapse whitespace so JSON serialization never throws.
+    auto appendClean = [](std::string& dst, std::string_view src) {
+        bool prevSpace = !dst.empty() && dst.back() == ' ';
+        std::size_t i = 0;
+        while (i < src.size()) {
+            const auto b = static_cast<unsigned char>(src[i]);
+            if (b < 0x80) {
+                if (b == '\n' || b == '\r' || b == '\t' || b == '\f' || b == ' ') {
+                    if (!prevSpace) {
+                        dst.push_back(' ');
+                        prevSpace = true;
+                    }
+                } else if (b >= 0x20 && b != 0x7F) {
+                    dst.push_back(static_cast<char>(b));
+                    prevSpace = false;
+                }
+                ++i;
+            } else {
+                std::size_t seqLen = 0;
+                if ((b & 0xE0) == 0xC0)
+                    seqLen = 2;
+                else if ((b & 0xF0) == 0xE0)
+                    seqLen = 3;
+                else if ((b & 0xF8) == 0xF0)
+                    seqLen = 4;
+                bool valid = seqLen >= 2 && i + seqLen <= src.size();
+                for (std::size_t k = 1; valid && k < seqLen; ++k)
+                    if ((static_cast<unsigned char>(src[i + k]) & 0xC0) != 0x80)
+                        valid = false;
+                if (valid) {
+                    dst.append(src.data() + i, seqLen);
+                    prevSpace = false;
+                    i += seqLen;
+                } else {
+                    ++i;
+                }
+            }
+        }
+    };
+
+    std::string out;
+    out.reserve((winEnd - winStart) + 16);
+    if (winStart > 0)
+        out += "\xE2\x80\xA6"; // …
+    appendClean(out, view.substr(winStart, bestPos - winStart));
+    out += "\xC2\xAB"; // «
+    appendClean(out, view.substr(bestPos, matchEnd - bestPos));
+    out += "\xC2\xBB"; // »
+    appendClean(out, view.substr(matchEnd, winEnd - matchEnd));
+    if (winEnd < view.size())
+        out += "\xE2\x80\xA6"; // …
+    return out;
+}
+
 Outcome<Json> localSearch(const LocalPolicy& policy, const SearchRequest& request,
                           SearchDetail detail) try {
     if (request.expired())
         return std::unexpected(kTimeout);
+    // Overlap YAMS semantic lookup with local SQLite catalog + FTS5 reads, using a local
+    // stop_source so early errors/unwinds cancel the subprocess immediately.
+    std::stop_source yamsStop;
+    std::stop_callback bridgeStop(request.stop, [&yamsStop] { yamsStop.request_stop(); });
+    auto yamsReq = request;
+    yamsReq.stop = yamsStop.get_token();
+    auto yamsFuture = std::async(std::launch::async, fetchYamsRanks, std::move(yamsReq));
+    struct StopGuard {
+        std::stop_source& src;
+        ~StopGuard() { src.request_stop(); }
+    } stopGuard{yamsStop};
+
     auto papers = cachedPapers(policy.corpus, request.stop, detail.full);
     if (request.expired())
         return std::unexpected(kTimeout);
@@ -750,7 +897,7 @@ Outcome<Json> localSearch(const LocalPolicy& policy, const SearchRequest& reques
         return std::unexpected(papers.error());
     if (auto matched = matchBodies(policy.corpus, request, *papers); !matched)
         return std::unexpected(matched.error());
-    applyYamsHybridRrf(request, *papers);
+    applyYamsHybridRrf(yamsFuture.get(), *papers);
     auto page = searchCache(request, std::move(*papers));
     if (!page) {
         if (page.error() == SearchError::Cancelled)
@@ -761,6 +908,15 @@ Outcome<Json> localSearch(const LocalPolicy& policy, const SearchRequest& reques
             return std::unexpected(kInvalidCorpus);
         return std::unexpected(
             Failure{"invalid_input", "Check the query and page limits. See papers search --help."});
+    }
+    if (request.snippets) {
+        for (auto& hit : page->hits) {
+            if (request.stop.stop_requested() || request.expired())
+                break;
+            if (hit.paper.fullText)
+                hit.paper.bodySnippet =
+                    extractBodySnippet(policy.corpus, hit.paper, request.query);
+        }
     }
     return searchResponse(request, *page, detail);
 } catch (const Json::exception&) {
@@ -842,7 +998,7 @@ void contribute(Pool& pool, Json hits, bool local, Identities& aliases) {
             work.local = local;
         } else if (hit.at("source") != "grimmory") {
             for (auto field : {"pdf_url", "oa_pdf_url", "url", "abstract", "venue",
-                               "citation_count", "authors", "year"})
+                               "citation_count", "authors", "year", "snippet"})
                 if (hit.contains(field) && !work.hit.contains(field))
                     work.hit[field] = hit.at(field);
             for (auto& [field, value] : hit.at("ids").items())
@@ -948,10 +1104,17 @@ Outcome<Json> federatedSearch(const LocalPolicy& policy, const SearchRequest& re
             aliases.observe(hit);
         pages.emplace_back(std::move(hits), local);
     };
+    // Overlap workspaceSearch (research) with localSearch (paperseed) while preserving
+    // deterministic accept() order (paperseed first, then research).
+    std::future<Outcome<Json>> researchPending;
+    if (selection.research && selection.paperseed)
+        researchPending =
+            std::async(std::launch::async, [window] { return workspaceSearch(window); });
     if (selection.paperseed)
         accept("paperseed", localSearch(policy, window, selection.detail), true);
     if (selection.research)
-        accept("research", workspaceSearch(window), true);
+        accept("research",
+               researchPending.valid() ? researchPending.get() : workspaceSearch(window), true);
     if (request.stop.stop_requested())
         return std::unexpected(kCancelled);
     if (selection.grimmory) {

@@ -1303,7 +1303,7 @@ Outcome<Json> seedPaperRefs(const LocalPolicy& policy, std::string_view id, std:
 }
 
 Outcome<Json> enrichCorpus(const LocalPolicy& policy, std::size_t limit, bool dryRun,
-                           std::stop_token stop) try {
+                           std::size_t concurrency, std::stop_token stop) try {
     using Clock = std::chrono::steady_clock;
     using namespace std::chrono_literals;
 
@@ -1322,15 +1322,25 @@ Outcome<Json> enrichCorpus(const LocalPolicy& policy, std::size_t limit, bool dr
     if (!catalog)
         return std::unexpected(catalog.error());
 
-    std::size_t inspected = 0;
-    std::size_t enriched = 0;
-    std::size_t unchanged = 0;
-    std::size_t failed = 0;
+    struct Candidate {
+        std::string id;
+        std::string hash;
+        std::string curTitle;
+        bool needAuthors = false;
+        bool needYear = false;
+        bool needVenue = false;
+        bool needDoi = false;
+        bool hasFile = false;
+        std::string lookupDoi;
+        Outcome<Json> resolved = std::unexpected(Failure{"unavailable", ""});
+    };
 
+    std::vector<Candidate> candidates;
+    candidates.reserve(std::min<std::size_t>(limit, (*catalog)->size()));
     for (const auto& row : **catalog) {
         if (stop.stop_requested())
             return std::unexpected(kCancelled);
-        if (inspected >= limit)
+        if (candidates.size() >= limit)
             break;
         const auto& paper = row.at("paper");
         const auto& meta = paper.at("metadata");
@@ -1350,21 +1360,69 @@ Outcome<Json> enrichCorpus(const LocalPolicy& policy, std::size_t limit, bool dr
         if (lookupDoi.empty())
             continue;
 
-        ++inspected;
-        auto resolved = resolveDoi(lookupDoi, {stop, Clock::now() + 15s});
-        if (!resolved || !resolved->is_object() || text(*resolved, {"source"}) == "paperseed") {
+        Candidate c;
+        c.id = meta.at("id").get<std::string>();
+        c.hasFile = paper.contains("file") && paper.at("file").is_object();
+        c.hash = c.hasFile ? paper.at("file").value("hash", "") : std::string{};
+        c.curTitle = curTitle;
+        c.needAuthors = curAuthors.empty();
+        c.needYear = !hasYear;
+        c.needVenue = !hasVenue;
+        c.needDoi = text(meta, {"doi"}).empty();
+        c.lookupDoi = std::move(lookupDoi);
+        candidates.push_back(std::move(c));
+    }
+
+    // Fetch Crossref records concurrently with bounded polite concurrency; keep corpus writes
+    // strictly single-writer on the main thread below.
+    const std::size_t maxWorkers = std::clamp<std::size_t>(concurrency, 1, 8);
+    const std::size_t workerCount = std::min<std::size_t>(candidates.size(), maxWorkers);
+    std::atomic<std::size_t> cursor{0};
+    auto worker = [&] {
+        try {
+            while (!stop.stop_requested()) {
+                const auto idx = cursor.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= candidates.size())
+                    break;
+                candidates[idx].resolved =
+                    resolveDoi(candidates[idx].lookupDoi, {stop, Clock::now() + 15s});
+            }
+        } catch (...) {
+        }
+    };
+    if (workerCount <= 1) {
+        worker();
+    } else {
+        std::vector<std::jthread> pool;
+        pool.reserve(workerCount);
+        for (std::size_t i = 0; i < workerCount; ++i)
+            pool.emplace_back(worker);
+    }
+
+    if (stop.stop_requested())
+        return std::unexpected(kCancelled);
+
+    const std::size_t inspected = candidates.size();
+    std::size_t enriched = 0;
+    std::size_t unchanged = 0;
+    std::size_t failed = 0;
+
+    for (const auto& c : candidates) {
+        if (stop.stop_requested())
+            return std::unexpected(kCancelled);
+        if (!c.resolved || !c.resolved->is_object() || text(*c.resolved, {"source"}) == "paperseed") {
             ++failed;
             continue;
         }
-        const auto& rec = *resolved;
+        const auto& rec = *c.resolved;
         nlohmann::ordered_json patch = nlohmann::ordered_json::object();
         if (const auto t = text(rec, {"title"});
-            !t.empty() && (curTitle.empty() || curTitle.starts_with("Recovered paper ")))
+            !t.empty() && (c.curTitle.empty() || c.curTitle.starts_with("Recovered paper ")))
             patch["title"] = t;
-        if (curAuthors.empty() && rec.contains("authors") && rec.at("authors").is_array() &&
+        if (c.needAuthors && rec.contains("authors") && rec.at("authors").is_array() &&
             !rec.at("authors").empty())
             patch["authors"] = nlohmann::ordered_json::parse(rec.at("authors").dump());
-        if (!hasYear) {
+        if (c.needYear) {
             if (rec.contains("year") && rec.at("year").is_number_integer()) {
                 patch["year"] = rec.at("year").get<int>();
             } else {
@@ -1376,12 +1434,12 @@ Outcome<Json> enrichCorpus(const LocalPolicy& policy, std::size_t limit, bool dr
                     patch["year"] = y;
             }
         }
-        if (!hasVenue) {
+        if (c.needVenue) {
             if (const auto v = text(rec, {"venue", "container_title"}); !v.empty())
                 patch["venue"] = v;
         }
-        if (text(meta, {"doi"}).empty())
-            patch["doi"] = lookupDoi;
+        if (c.needDoi)
+            patch["doi"] = c.lookupDoi;
 
         if (patch.empty()) {
             ++unchanged;
@@ -1391,13 +1449,11 @@ Outcome<Json> enrichCorpus(const LocalPolicy& policy, std::size_t limit, bool dr
             ++enriched;
             continue;
         }
-        if (!paper.contains("file") || !paper.at("file").is_object()) {
+        if (!c.hasFile) {
             ++failed;
             continue;
         }
-        const auto id = meta.at("id").get<std::string>();
-        const auto hash = paper.at("file").value("hash", "");
-        auto pdfBytes = loadPdf(policy.corpus, id, hash);
+        auto pdfBytes = loadPdf(policy.corpus, c.id, c.hash);
         if (!pdfBytes) {
             ++failed;
             continue;
