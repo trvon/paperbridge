@@ -1,5 +1,4 @@
 #include <paperbridge/app/corpus.hpp>
-#include <paperbridge/app/identity.hpp>
 #include <paperbridge/app/platform.hpp>
 
 #include <nlohmann/json.hpp>
@@ -937,7 +936,8 @@ std::optional<CatalogRowLookup> readCachedCatalogRow(const fs::path& root, std::
 void syncCatalogCache(const fs::path& root, const platform::FileStamp& readStamp,
                       std::span<const CachedPaper> papers, std::size_t damaged,
                       std::span<const std::string> summaries,
-                      std::span<const std::string> rawRows) {
+                      std::span<const std::string> rawRows,
+                      std::span<const CatalogNormIds> normIds) {
     try {
         const auto manifest = root / "corpus.json";
         if (platform::fileStamp(manifest) != readStamp)
@@ -1051,9 +1051,12 @@ void syncCatalogCache(const fs::path& root, const platform::FileStamp& readStamp
                 idx < rawRows.size() ? std::string_view(rawRows[idx]) : std::string_view{};
             const auto foldedTitle =
                 p.titleFolded.empty() ? foldedTitleWords(p.title) : p.titleFolded;
-            const auto doiNorm = p.doi.empty() ? std::string{} : normalizedDoi(p.doi);
-            const auto arxivNorm = p.arxivId.empty() ? std::string{} : arxivId(p.arxivId);
-            const auto isbnNorm = p.isbn.empty() ? std::string{} : canonicalIsbn(p.isbn);
+            const std::string_view doiNorm =
+                idx < normIds.size() ? std::string_view(normIds[idx].doi) : std::string_view{};
+            const std::string_view arxivNorm =
+                idx < normIds.size() ? std::string_view(normIds[idx].arxiv) : std::string_view{};
+            const std::string_view isbnNorm =
+                idx < normIds.size() ? std::string_view(normIds[idx].isbn) : std::string_view{};
             if (sqlite3_reset(ins.get()) != SQLITE_OK ||
                 sqlite3_bind_int64(ins.get(), 1, seq++) != SQLITE_OK ||
                 !bindCol(ins.get(), 2, p.id) || !bindCol(ins.get(), 3, p.title) ||

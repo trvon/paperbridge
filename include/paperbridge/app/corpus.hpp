@@ -68,12 +68,19 @@ readCachedCatalogPapers(const std::filesystem::path& root, std::stop_token stop 
 readCachedCatalogRow(const std::filesystem::path& root, std::string_view id,
                      bool allowHashPrefix = false, std::string_view doiNorm = {},
                      std::string_view arxivNorm = {}, std::string_view isbnNorm = {});
+struct CatalogNormIds {
+    std::string doi;
+    std::string arxiv;
+    std::string isbn;
+};
+
 // Best-effort sync of the SQLite catalog mirror when paperbridge-fts.sqlite3 already exists.
 // readStamp must be captured before reading corpus.json so concurrent writes cannot stamp stale
 // rows with a newer FileStamp.
 void syncCatalogCache(const std::filesystem::path& root, const platform::FileStamp& readStamp,
                       std::span<const CachedPaper> papers, std::size_t damaged,
                       std::span<const std::string> summaries = {},
-                      std::span<const std::string> rawRows = {});
+                      std::span<const std::string> rawRows = {},
+                      std::span<const CatalogNormIds> normIds = {});
 
 } // namespace paperbridge

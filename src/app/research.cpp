@@ -429,6 +429,8 @@ Outcome<std::vector<CachedPaper>> cachedPapers(const fs::path& root, std::stop_t
     summaries.reserve(catalog->size());
     std::vector<std::string> rawRows;
     rawRows.reserve(catalog->size());
+    std::vector<CatalogNormIds> normIds;
+    normIds.reserve(catalog->size());
     for (const auto& entry : *catalog) {
         if (stop.stop_requested())
             return std::unexpected(kCancelled);
@@ -466,9 +468,12 @@ Outcome<std::vector<CachedPaper>> cachedPapers(const fs::path& root, std::stop_t
         summaries.push_back(
             paperSummary(root, entry).dump(-1, ' ', false, Json::error_handler_t::replace));
         rawRows.push_back(entry.dump(-1, ' ', false, Json::error_handler_t::replace));
+        normIds.push_back({row.doi.empty() ? std::string{} : normalizedDoi(row.doi),
+                           row.arxivId.empty() ? std::string{} : arxivId(row.arxivId),
+                           row.isbn.empty() ? std::string{} : canonicalIsbn(row.isbn)});
     }
     if (readStamp && settled(*readStamp))
-        syncCatalogCache(root, *readStamp, papers, damaged, summaries, rawRows);
+        syncCatalogCache(root, *readStamp, papers, damaged, summaries, rawRows, normIds);
     if (!abstracts) {
         for (auto& row : papers)
             row.abstractText.clear();
