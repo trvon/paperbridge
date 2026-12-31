@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <memory>
@@ -223,6 +224,18 @@ std::expected<SearchPage, SearchError> searchCache(const SearchRequest& request,
     std::ranges::sort(tokens);
     tokens.erase(std::ranges::unique(tokens).begin(), tokens.end());
 
+    const auto authorNeedle =
+        request.authorFilter.empty() ? std::string{} : words(fold(request.authorFilter));
+    auto parseYear = [](std::string_view y) -> int {
+        if (y.size() < 4)
+            return 0;
+        int val = 0;
+        if (std::from_chars(y.data(), y.data() + 4, val).ec != std::errc{} || val < 1000 ||
+            val > 2999)
+            return 0;
+        return val;
+    };
+
     std::unordered_set<std::string> ids;
     ids.reserve(papers.size());
     std::vector<Candidate> candidates;
@@ -238,6 +251,25 @@ std::expected<SearchPage, SearchError> searchCache(const SearchRequest& request,
         hit.append(paper.id);
         if (!planOpen({.hitId = hit, .paperId = {}}, metadata) || !ids.insert(paper.id).second) {
             return std::unexpected(SearchError::InvalidCatalog);
+        }
+        if (request.yearMin > 0 || request.yearMax > 0) {
+            const int y = parseYear(paper.year);
+            if (y == 0 || (request.yearMin > 0 && y < request.yearMin) ||
+                (request.yearMax > 0 && y > request.yearMax))
+                continue;
+        }
+        if (!request.authorFilter.empty()) {
+            if (authorNeedle.empty())
+                continue;
+            bool matchedAuthor = false;
+            for (const auto& a : paper.authors) {
+                if (words(fold(a)).contains(authorNeedle)) {
+                    matchedAuthor = true;
+                    break;
+                }
+            }
+            if (!matchedAuthor)
+                continue;
         }
         if (!paper.doi.empty())
             paper.doi = normalizedDoi(paper.doi);
@@ -304,10 +336,24 @@ std::expected<SearchPage, SearchError> searchCache(const SearchRequest& request,
     }
     if (request.stop.stop_requested())
         return std::unexpected(SearchError::Cancelled);
-    std::ranges::sort(candidates, {}, [](const Candidate& candidate) {
-        return std::tuple{-candidate.hit.score, candidate.titleLength,
-                          std::string_view(candidate.hit.paper.id)};
-    });
+    if (request.sortBy == "year-desc") {
+        std::ranges::sort(candidates, {}, [&](const Candidate& candidate) {
+            const int y = parseYear(candidate.hit.paper.year);
+            return std::tuple{-y, -candidate.hit.score, candidate.titleLength,
+                              std::string_view(candidate.hit.paper.id)};
+        });
+    } else if (request.sortBy == "year-asc") {
+        std::ranges::sort(candidates, {}, [&](const Candidate& candidate) {
+            const int y = parseYear(candidate.hit.paper.year);
+            return std::tuple{y == 0 ? 1 : 0, y, -candidate.hit.score, candidate.titleLength,
+                              std::string_view(candidate.hit.paper.id)};
+        });
+    } else {
+        std::ranges::sort(candidates, {}, [](const Candidate& candidate) {
+            return std::tuple{-candidate.hit.score, candidate.titleLength,
+                              std::string_view(candidate.hit.paper.id)};
+        });
+    }
 
     // Reconcile copies before consuming either the source budget or the page offset.
     SearchPage page;

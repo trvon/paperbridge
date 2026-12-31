@@ -26,9 +26,11 @@
 #include <CLI/CLI.hpp>
 #include <curl/curl.h>
 
+#include <charconv>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -613,6 +615,15 @@ int main(int argc, char** argv) {
                        "Abstract length with --detail full (default 280; 0: no limit)");
     search->add_flag("--snippets", query.snippets,
                      "Include FTS5 full-text match snippets on local hits");
+    std::string yearFilter;
+    search->add_option("--year", yearFilter,
+                       "Filter local hits by year or inclusive range (e.g. 2024 or 2020-2026)");
+    search->add_option("--author", query.authorFilter,
+                       "Filter local hits by author substring (case-insensitive)");
+    search
+        ->add_option("--sort", query.sortBy,
+                     "Order local hits by relevance (default), year-desc, or year-asc")
+        ->check(CLI::IsMember({"relevance", "year-desc", "year-asc"}));
     std::string searchLog;
     bool logYams = false;
     search->add_option("--audit-jsonl", searchLog,
@@ -703,6 +714,8 @@ int main(int argc, char** argv) {
     share->add_flag("--check", checkOnly, "Only check the license");
     auto* reindex = command(papers, "reindex", "Rebuild the full-text index of stored papers");
     auto* corpusStatus = command(papers, "status", "Count stored papers");
+    auto* corpusStatsCmd =
+        command(papers, "stats", "Show corpus coverage, year distribution, top venues, and size");
     auto* verify = command(papers, "verify", "Verify stored files against their BLAKE3 hashes");
     bool verifyRepair = false;
     verify->add_flag("--repair", verifyRepair,
@@ -831,9 +844,8 @@ int main(int argc, char** argv) {
     std::string root;
     for (auto* sub :
          {serve, status, search, check, open, quote, draft, list, add, remove, exported, share,
-          reindex, corpusStatus, verify, merge, mirrorStatus, mirrorDrain, seedRefs, enrich,
-          links[0], links[1],
-          links[2], fetch.app(), read})
+          reindex, corpusStatus, corpusStatsCmd, verify, merge, mirrorStatus, mirrorDrain, seedRefs,
+          enrich, links[0], links[1], links[2], fetch.app(), read})
         sub->add_option("--corpus", root, "Corpus directory (default: the configured one)");
 
     auto words = console::currentRoute({argv + 1, argv + argc});
@@ -965,6 +977,28 @@ int main(int argc, char** argv) {
                             profile == "full" ? McpProfile::Full : McpProfile::Core);
         if (*status || *corpusStatus)
             return showStatus(*policy, corpusStatus->parsed(), online, json);
+        if (*corpusStatsCmd) {
+            auto st = corpusStats(policy->corpus);
+            if (!st)
+                return report(st.error(), json);
+            if (json) {
+                std::cout << *st << '\n';
+            } else {
+                const auto total = st->at("papers").get<std::size_t>();
+                const auto bytes = st->at("storage_bytes").at("total").get<std::uint64_t>();
+                const double mib = static_cast<double>(bytes) / (1024.0 * 1024.0);
+                std::cout << "Papers: " << total << " (PDF: " << st->at("with_pdf").get<std::size_t>()
+                          << ", full text: " << st->at("with_full_text").get<std::size_t>()
+                          << ", YAMS: " << st->at("with_yams").get<std::size_t>() << ")\n"
+                          << "Metadata: DOI " << st->at("with_doi").get<std::size_t>() << ", arXiv "
+                          << st->at("with_arxiv").get<std::size_t>() << ", authors "
+                          << st->at("with_authors").get<std::size_t>() << ", venue "
+                          << st->at("with_venue").get<std::size_t>() << ", incomplete "
+                          << st->at("incomplete_metadata").get<std::size_t>() << '\n'
+                          << "Storage: " << std::fixed << std::setprecision(1) << mib << " MiB\n";
+            }
+            return 0;
+        }
         Tools tools(*policy, limitMs);
         auto show = [&](const Outcome<Json>& result) {
             if (!result)
@@ -1159,6 +1193,30 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (*search) {
+            if (!yearFilter.empty()) {
+                auto parseYr = [](std::string_view sv) -> int {
+                    int y = 0;
+                    if (sv.size() != 4 ||
+                        std::from_chars(sv.data(), sv.data() + 4, y).ec != std::errc{} ||
+                        y < 1000 || y > 2999)
+                        return 0;
+                    return y;
+                };
+                if (const auto dash = yearFilter.find('-'); dash != std::string::npos) {
+                    const int lo = parseYr(std::string_view(yearFilter).substr(0, dash));
+                    const int hi = parseYr(std::string_view(yearFilter).substr(dash + 1));
+                    if (lo == 0 || hi == 0 || lo > hi)
+                        return refuse("Use --year YYYY or --year YYYY-YYYY (with start <= end).");
+                    query.yearMin = lo;
+                    query.yearMax = hi;
+                } else {
+                    const int y = parseYr(yearFilter);
+                    if (y == 0)
+                        return refuse("Use --year YYYY or --year YYYY-YYYY.");
+                    query.yearMin = y;
+                    query.yearMax = y;
+                }
+            }
             const bool grimmory = std::ranges::contains(sources, "grimmory");
             const bool fromStore = std::ranges::contains(sources, "paperseed");
             const bool local =
@@ -1174,6 +1232,11 @@ int main(int argc, char** argv) {
             const bool cacheOnly = cache == "only" && sources.empty();
             const bool mixed =
                 grimmory && sources.size() == 2 && std::ranges::contains(sources, "paperseed");
+            const bool hasLocalFilters =
+                query.yearMin > 0 || query.yearMax > 0 || !query.authorFilter.empty() ||
+                (!query.sortBy.empty() && query.sortBy != "relevance");
+            if (hasLocalFilters && !(local || mixed || cacheOnly))
+                return refuse("--year, --author, and --sort require --sources paperseed or --cache only.");
             Outcome<Json> page;
             if (local || mixed || cacheOnly) {
                 const SearchDetail shown{detail == "full", abstractChars};

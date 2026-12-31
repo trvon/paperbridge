@@ -11,7 +11,8 @@ using Catalog = std::shared_ptr<const nlohmann::json>;
 [[nodiscard]] Outcome<Catalog> loadCatalog(const std::filesystem::path& root,
                                            std::size_t* damaged = nullptr);
 [[nodiscard]] Outcome<std::vector<CachedPaper>>
-cachedPapers(const std::filesystem::path& root, std::stop_token stop = {}, bool abstracts = false);
+cachedPapers(const std::filesystem::path& root, std::stop_token stop = {}, bool abstracts = false,
+             std::size_t* damagedOut = nullptr);
 // Papers that are being written, in the user's YAMS store or in an exported file.
 [[nodiscard]] bool workspaceReady();
 [[nodiscard]] Outcome<nlohmann::json> workspaceSearch(const SearchRequest& request);

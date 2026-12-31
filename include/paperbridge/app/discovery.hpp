@@ -19,6 +19,10 @@ struct SearchRequest {
     using Clock = std::chrono::steady_clock;
     Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(6000);
     bool snippets = false;
+    int yearMin = 0;
+    int yearMax = 0;
+    std::string authorFilter{};
+    std::string sortBy{}; // "", "relevance", "year-desc", "year-asc"
 
     [[nodiscard]] bool expired() const { return Clock::now() >= deadline; }
 };
