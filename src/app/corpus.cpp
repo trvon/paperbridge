@@ -1,6 +1,7 @@
 #include <paperbridge/app/corpus.hpp>
 #include <paperbridge/app/platform.hpp>
 
+#include <nlohmann/json.hpp>
 #include <sqlite3.h>
 #include <blake3.h>
 
@@ -277,6 +278,9 @@ Outcome<std::size_t> rebuildIndex(const fs::path& root, std::span<const CachedPa
             return std::unexpected(kIndexError);
         }
     }
+    // Compact FTS5 b-tree segments into a single optimal level before commit.
+    static_cast<void>(
+        sqlite3_exec(db, "INSERT INTO bodies(bodies) VALUES('optimize')", nullptr, nullptr, nullptr));
     if (sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK) {
         return std::unexpected(kIndexError);
     }
@@ -504,6 +508,398 @@ Outcome<void> matchBodies(const fs::path& root, const SearchRequest& request,
         paper.bodyScore = 0.0;
     }
     return {};
+}
+
+namespace {
+constexpr auto kCatalogCacheSchema = R"sql(
+    CREATE TABLE IF NOT EXISTS catalog_meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        device INTEGER NOT NULL,
+        node INTEGER NOT NULL,
+        size INTEGER NOT NULL,
+        mtime INTEGER NOT NULL,
+        ctime INTEGER NOT NULL,
+        damaged INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS catalog_cache (
+        seq INTEGER PRIMARY KEY,
+        id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        doi TEXT NOT NULL,
+        arxiv_id TEXT NOT NULL,
+        isbn TEXT NOT NULL,
+        year TEXT NOT NULL,
+        venue TEXT NOT NULL,
+        url TEXT NOT NULL,
+        hash TEXT NOT NULL,
+        full_text INTEGER NOT NULL,
+        pdf INTEGER NOT NULL,
+        yams INTEGER NOT NULL,
+        authors_json TEXT NOT NULL,
+        abstract_text TEXT NOT NULL,
+        summary_json TEXT NOT NULL DEFAULT ''
+    );
+)sql";
+
+bool catalogMetaMatches(sqlite3* db, const platform::FileStamp& stamp, std::size_t* damagedOut) {
+    auto stmt = prepare(
+        db, "SELECT device, node, size, mtime, ctime, damaged FROM catalog_meta WHERE id = 1");
+    if (!stmt || sqlite3_step(stmt.get()) != SQLITE_ROW)
+        return false;
+    const auto dev = static_cast<std::uint64_t>(sqlite3_column_int64(stmt.get(), 0));
+    const auto node = static_cast<std::uint64_t>(sqlite3_column_int64(stmt.get(), 1));
+    const auto size = static_cast<std::uint64_t>(sqlite3_column_int64(stmt.get(), 2));
+    const auto mtime = sqlite3_column_int64(stmt.get(), 3);
+    const auto ctime = sqlite3_column_int64(stmt.get(), 4);
+    const auto dmg = sqlite3_column_int64(stmt.get(), 5);
+    if (dev != stamp.device || node != stamp.node || size != stamp.size ||
+        mtime != stamp.modified.count() || ctime != stamp.changed.count() || dmg < 0)
+        return false;
+    if (damagedOut)
+        *damagedOut = static_cast<std::size_t>(dmg);
+    return true;
+}
+
+std::string colString(sqlite3_stmt* stmt, int col) {
+    const auto* txt = sqlite3_column_text(stmt, col);
+    if (!txt)
+        return {};
+    return std::string(reinterpret_cast<const char*>(txt),
+                       static_cast<std::size_t>(sqlite3_column_bytes(stmt, col)));
+}
+
+struct ReadTx {
+    sqlite3* db = nullptr;
+    bool active = false;
+    explicit ReadTx(sqlite3* conn) : db(conn) {
+        active = db && sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr) == SQLITE_OK;
+    }
+    ~ReadTx() {
+        if (active && db)
+            static_cast<void>(sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr));
+    }
+    ReadTx(const ReadTx&) = delete;
+    ReadTx& operator=(const ReadTx&) = delete;
+};
+} // namespace
+
+std::optional<CatalogStats> readCachedCatalogStats(const fs::path& root) {
+    const auto manifest = root / "corpus.json";
+    const auto stamp = platform::fileStamp(manifest);
+    if (!stamp)
+        return std::nullopt;
+    const auto indexPath = root / kIndexName;
+    std::error_code ec;
+    if (!fs::exists(indexPath, ec) || ec)
+        return std::nullopt;
+    auto connection = openIndex(indexPath, SQLITE_OPEN_READONLY);
+    if (!connection)
+        return std::nullopt;
+    auto* db = connection->get();
+    ReadTx tx(db);
+    if (!tx.active)
+        return std::nullopt;
+    std::size_t damaged = 0;
+    if (!catalogMetaMatches(db, *stamp, &damaged))
+        return std::nullopt;
+    auto countStmt = prepare(db, "SELECT COUNT(*) FROM catalog_cache");
+    if (!countStmt || sqlite3_step(countStmt.get()) != SQLITE_ROW)
+        return std::nullopt;
+    const auto count = sqlite3_column_int64(countStmt.get(), 0);
+    if (count < 0)
+        return std::nullopt;
+    return CatalogStats{.count = static_cast<std::size_t>(count), .damaged = damaged};
+}
+
+std::optional<std::vector<std::string>>
+readCachedCatalogSummaries(const fs::path& root, std::size_t offset, std::size_t limit,
+                           std::size_t* totalOut, std::size_t* damagedOut) {
+    const auto manifest = root / "corpus.json";
+    const auto stamp = platform::fileStamp(manifest);
+    if (!stamp)
+        return std::nullopt;
+    const auto indexPath = root / kIndexName;
+    std::error_code ec;
+    if (!fs::exists(indexPath, ec) || ec)
+        return std::nullopt;
+    auto connection = openIndex(indexPath, SQLITE_OPEN_READONLY);
+    if (!connection)
+        return std::nullopt;
+    auto* db = connection->get();
+    ReadTx tx(db);
+    if (!tx.active)
+        return std::nullopt;
+    std::size_t damaged = 0;
+    if (!catalogMetaMatches(db, *stamp, &damaged))
+        return std::nullopt;
+    if (damagedOut)
+        *damagedOut = damaged;
+    if (totalOut) {
+        auto countStmt = prepare(db, "SELECT COUNT(*) FROM catalog_cache");
+        if (!countStmt || sqlite3_step(countStmt.get()) != SQLITE_ROW)
+            return std::nullopt;
+        const auto cnt = sqlite3_column_int64(countStmt.get(), 0);
+        if (cnt < 0)
+            return std::nullopt;
+        *totalOut = static_cast<std::size_t>(cnt);
+    }
+    auto stmt =
+        prepare(db, "SELECT summary_json FROM catalog_cache ORDER BY seq LIMIT ? OFFSET ?");
+    if (!stmt)
+        return std::nullopt;
+    const sqlite3_int64 sqlLimit =
+        limit > static_cast<std::size_t>(std::numeric_limits<sqlite3_int64>::max())
+            ? -1
+            : static_cast<sqlite3_int64>(limit);
+    const sqlite3_int64 sqlOffset =
+        offset > static_cast<std::size_t>(std::numeric_limits<sqlite3_int64>::max())
+            ? std::numeric_limits<sqlite3_int64>::max()
+            : static_cast<sqlite3_int64>(offset);
+    if (sqlite3_bind_int64(stmt.get(), 1, sqlLimit) != SQLITE_OK ||
+        sqlite3_bind_int64(stmt.get(), 2, sqlOffset) != SQLITE_OK)
+        return std::nullopt;
+    std::vector<std::string> out;
+    if (limit <= 4096)
+        out.reserve(limit);
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
+        auto s = colString(stmt.get(), 0);
+        if (s.empty())
+            return std::nullopt;
+        out.push_back(std::move(s));
+    }
+    if (rc != SQLITE_DONE)
+        return std::nullopt;
+    return out;
+}
+
+std::optional<std::vector<CachedPaper>> readCachedCatalogPapers(
+    const fs::path& root, std::stop_token stop, bool abstracts, std::size_t offset,
+    std::size_t limit, std::size_t* totalOut, std::size_t* damagedOut) {
+    const auto manifest = root / "corpus.json";
+    const auto stamp = platform::fileStamp(manifest);
+    if (!stamp)
+        return std::nullopt;
+    const auto indexPath = root / kIndexName;
+    std::error_code ec;
+    if (!fs::exists(indexPath, ec) || ec)
+        return std::nullopt;
+    auto connection = openIndex(indexPath, SQLITE_OPEN_READONLY);
+    if (!connection)
+        return std::nullopt;
+    auto* db = connection->get();
+    ReadTx tx(db);
+    if (!tx.active)
+        return std::nullopt;
+    std::size_t damaged = 0;
+    if (!catalogMetaMatches(db, *stamp, &damaged))
+        return std::nullopt;
+    if (damagedOut)
+        *damagedOut = damaged;
+    if (totalOut) {
+        auto countStmt = prepare(db, "SELECT COUNT(*) FROM catalog_cache");
+        if (!countStmt || sqlite3_step(countStmt.get()) != SQLITE_ROW)
+            return std::nullopt;
+        const auto cnt = sqlite3_column_int64(countStmt.get(), 0);
+        if (cnt < 0)
+            return std::nullopt;
+        *totalOut = static_cast<std::size_t>(cnt);
+    }
+    const char* sql =
+        abstracts
+            ? "SELECT id, title, doi, arxiv_id, isbn, year, venue, url, hash, full_text, pdf, "
+              "yams, authors_json, abstract_text FROM catalog_cache ORDER BY seq LIMIT ? OFFSET ?"
+            : "SELECT id, title, doi, arxiv_id, isbn, year, venue, url, hash, full_text, pdf, "
+              "yams, authors_json, '' FROM catalog_cache ORDER BY seq LIMIT ? OFFSET ?";
+    auto stmt = prepare(db, sql);
+    if (!stmt)
+        return std::nullopt;
+    const sqlite3_int64 sqlLimit =
+        limit > static_cast<std::size_t>(std::numeric_limits<sqlite3_int64>::max())
+            ? -1
+            : static_cast<sqlite3_int64>(limit);
+    const sqlite3_int64 sqlOffset =
+        offset > static_cast<std::size_t>(std::numeric_limits<sqlite3_int64>::max())
+            ? std::numeric_limits<sqlite3_int64>::max()
+            : static_cast<sqlite3_int64>(offset);
+    if (sqlite3_bind_int64(stmt.get(), 1, sqlLimit) != SQLITE_OK ||
+        sqlite3_bind_int64(stmt.get(), 2, sqlOffset) != SQLITE_OK)
+        return std::nullopt;
+
+    std::vector<CachedPaper> papers;
+    if (limit <= 4096)
+        papers.reserve(limit);
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
+        if (stop.stop_requested())
+            return std::nullopt;
+        CachedPaper row;
+        row.id = colString(stmt.get(), 0);
+        row.title = colString(stmt.get(), 1);
+        row.doi = colString(stmt.get(), 2);
+        row.arxivId = colString(stmt.get(), 3);
+        row.isbn = colString(stmt.get(), 4);
+        row.year = colString(stmt.get(), 5);
+        row.venue = colString(stmt.get(), 6);
+        row.url = colString(stmt.get(), 7);
+        row.hash = colString(stmt.get(), 8);
+        row.fullText = sqlite3_column_int(stmt.get(), 9) != 0;
+        row.pdf = sqlite3_column_int(stmt.get(), 10) != 0;
+        row.yams = sqlite3_column_int(stmt.get(), 11) != 0;
+        const auto authorsStr = colString(stmt.get(), 12);
+        if (!authorsStr.empty() && authorsStr != "[]") {
+            if (authorsStr.front() == '[') {
+                const auto parsed = nlohmann::json::parse(authorsStr, nullptr, false);
+                if (parsed.is_array()) {
+                    row.authors.reserve(parsed.size());
+                    for (const auto& a : parsed)
+                        if (a.is_string() && !a.get_ref<const std::string&>().empty())
+                            row.authors.push_back(a.get<std::string>());
+                }
+            } else {
+                std::size_t pos = 0;
+                while (pos < authorsStr.size()) {
+                    const auto sep = authorsStr.find('\x1f', pos);
+                    const auto len = sep == std::string::npos ? authorsStr.size() - pos : sep - pos;
+                    if (len > 0)
+                        row.authors.emplace_back(authorsStr.data() + pos, len);
+                    if (sep == std::string::npos)
+                        break;
+                    pos = sep + 1;
+                }
+            }
+        }
+        if (abstracts)
+            row.abstractText = colString(stmt.get(), 13);
+        papers.push_back(std::move(row));
+    }
+    if (rc != SQLITE_DONE)
+        return std::nullopt;
+    return papers;
+}
+
+void syncCatalogCache(const fs::path& root, const platform::FileStamp& readStamp,
+                      std::span<const CachedPaper> papers, std::size_t damaged,
+                      std::span<const std::string> summaries) {
+    try {
+        const auto manifest = root / "corpus.json";
+        if (platform::fileStamp(manifest) != readStamp)
+            return;
+        const auto indexPath = root / kIndexName;
+        std::error_code ec;
+        if (!fs::exists(indexPath, ec) || ec || platform::isLink(indexPath))
+            return;
+        auto connection = openIndex(indexPath, SQLITE_OPEN_READWRITE);
+        if (!connection)
+            return;
+        auto* db = connection->get();
+        if (sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK)
+            return;
+        if (sqlite3_exec(db, kCatalogCacheSchema, nullptr, nullptr, nullptr) != SQLITE_OK) {
+            static_cast<void>(sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr));
+            return;
+        }
+        // Upgrade older catalog_cache tables that lacked summary_json.
+        const bool addedSummaryCol =
+            sqlite3_exec(db,
+                         "ALTER TABLE catalog_cache ADD COLUMN summary_json TEXT NOT NULL "
+                         "DEFAULT ''",
+                         nullptr, nullptr, nullptr) == SQLITE_OK;
+        bool needsSummaries = addedSummaryCol;
+        if (!needsSummaries && !summaries.empty()) {
+            auto emptyCheck =
+                prepare(db, "SELECT 1 FROM catalog_cache WHERE summary_json = '' LIMIT 1");
+            if (!emptyCheck || sqlite3_step(emptyCheck.get()) == SQLITE_ROW)
+                needsSummaries = true;
+        }
+        if (!needsSummaries && catalogMetaMatches(db, readStamp, nullptr)) {
+            static_cast<void>(sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr));
+            return;
+        }
+        if (sqlite3_exec(db, "DELETE FROM catalog_cache; DELETE FROM catalog_meta;", nullptr,
+                         nullptr, nullptr) != SQLITE_OK) {
+            static_cast<void>(sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr));
+            return;
+        }
+        auto ins = prepare(
+            db,
+            "INSERT INTO catalog_cache(seq, id, title, doi, arxiv_id, isbn, year, venue, url, "
+            "hash, full_text, pdf, yams, authors_json, abstract_text, summary_json) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+        if (!ins) {
+            static_cast<void>(sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr));
+            return;
+        }
+        auto bindCol = [](sqlite3_stmt* s, int idx, std::string_view v) {
+            return sqlite3_bind_text64(s, idx, v.data(), v.size(), SQLITE_TRANSIENT, SQLITE_UTF8) ==
+                   SQLITE_OK;
+        };
+        sqlite3_int64 seq = 0;
+        for (std::size_t idx = 0; idx < papers.size(); ++idx) {
+            const auto& p = papers[idx];
+            bool needsJsonAuthors = !p.authors.empty() && !p.authors.front().empty() &&
+                                    p.authors.front().front() == '[';
+            if (!needsJsonAuthors) {
+                for (const auto& a : p.authors) {
+                    if (a.find('\x1f') != std::string::npos) {
+                        needsJsonAuthors = true;
+                        break;
+                    }
+                }
+            }
+            std::string authorsPacked;
+            if (needsJsonAuthors) {
+                authorsPacked = nlohmann::json(p.authors).dump();
+            } else {
+                for (std::size_t a = 0; a < p.authors.size(); ++a) {
+                    if (a > 0)
+                        authorsPacked.push_back('\x1f');
+                    authorsPacked += p.authors[a];
+                }
+            }
+            const std::string_view summary =
+                idx < summaries.size() ? std::string_view(summaries[idx]) : std::string_view{};
+            if (sqlite3_reset(ins.get()) != SQLITE_OK ||
+                sqlite3_bind_int64(ins.get(), 1, seq++) != SQLITE_OK ||
+                !bindCol(ins.get(), 2, p.id) || !bindCol(ins.get(), 3, p.title) ||
+                !bindCol(ins.get(), 4, p.doi) || !bindCol(ins.get(), 5, p.arxivId) ||
+                !bindCol(ins.get(), 6, p.isbn) || !bindCol(ins.get(), 7, p.year) ||
+                !bindCol(ins.get(), 8, p.venue) || !bindCol(ins.get(), 9, p.url) ||
+                !bindCol(ins.get(), 10, p.hash) ||
+                sqlite3_bind_int(ins.get(), 11, p.fullText ? 1 : 0) != SQLITE_OK ||
+                sqlite3_bind_int(ins.get(), 12, p.pdf ? 1 : 0) != SQLITE_OK ||
+                sqlite3_bind_int(ins.get(), 13, p.yams ? 1 : 0) != SQLITE_OK ||
+                !bindCol(ins.get(), 14, authorsPacked) || !bindCol(ins.get(), 15, p.abstractText) ||
+                !bindCol(ins.get(), 16, summary) || sqlite3_step(ins.get()) != SQLITE_DONE) {
+                static_cast<void>(sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr));
+                return;
+            }
+        }
+        auto meta = prepare(db,
+                            "INSERT INTO catalog_meta(id, device, node, size, mtime, ctime, "
+                            "damaged) VALUES(1,?,?,?,?,?,?)");
+        if (!meta ||
+            sqlite3_bind_int64(meta.get(), 1, static_cast<sqlite3_int64>(readStamp.device)) !=
+                SQLITE_OK ||
+            sqlite3_bind_int64(meta.get(), 2, static_cast<sqlite3_int64>(readStamp.node)) !=
+                SQLITE_OK ||
+            sqlite3_bind_int64(meta.get(), 3, static_cast<sqlite3_int64>(readStamp.size)) !=
+                SQLITE_OK ||
+            sqlite3_bind_int64(meta.get(), 4, readStamp.modified.count()) != SQLITE_OK ||
+            sqlite3_bind_int64(meta.get(), 5, readStamp.changed.count()) != SQLITE_OK ||
+            sqlite3_bind_int64(meta.get(), 6, static_cast<sqlite3_int64>(damaged)) != SQLITE_OK ||
+            sqlite3_step(meta.get()) != SQLITE_DONE) {
+            static_cast<void>(sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr));
+            return;
+        }
+        // Re-verify FileStamp did not change mid-sync before committing.
+        if (platform::fileStamp(manifest) != readStamp) {
+            static_cast<void>(sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr));
+            return;
+        }
+        static_cast<void>(sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr));
+    } catch (...) {
+    }
 }
 
 } // namespace paperbridge

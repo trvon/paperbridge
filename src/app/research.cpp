@@ -12,8 +12,11 @@
 #include <paperbridge/app/import.hpp>
 #include <paperbridge/app/pdf.hpp>
 #include <paperbridge/app/platform.hpp>
+#include <paperbridge/app/records.hpp>
 #include <paperbridge/app/research.hpp>
+#include <paperbridge/app/settings.hpp>
 #include <paperbridge/app/vox.hpp>
+#include <paperbridge/app/yams.hpp>
 
 namespace paperbridge {
 using Json = nlohmann::json;
@@ -392,12 +395,19 @@ Outcome<std::vector<CachedPaper>> cachedPapers(const fs::path& root, std::stop_t
     if (!fs::exists(root / "corpus.json")) {
         return papers;
     }
-    const auto loaded = loadCatalog(root);
+    if (auto cached = readCachedCatalogPapers(root, stop, abstracts); cached) {
+        return std::move(*cached);
+    }
+    const auto readStamp = platform::fileStamp(root / "corpus.json");
+    std::size_t damaged = 0;
+    const auto loaded = loadCatalog(root, &damaged);
     if (!loaded) {
         return std::unexpected(loaded.error());
     }
     const auto& catalog = *loaded;
     papers.reserve(catalog->size());
+    std::vector<std::string> summaries;
+    summaries.reserve(catalog->size());
     for (const auto& entry : *catalog) {
         if (stop.stop_requested())
             return std::unexpected(kCancelled);
@@ -424,8 +434,6 @@ Outcome<std::vector<CachedPaper>> cachedPapers(const fs::path& root, std::stop_t
                                      {"abstract_note", &row.abstractText},
                                      {"arxiv_id", &row.arxivId},
                                      {"isbn", &row.isbn}}) {
-            if (target == &row.abstractText && !abstracts)
-                continue;
             const auto value = metadata.find(field);
             if (value == metadata.end())
                 continue;
@@ -434,6 +442,14 @@ Outcome<std::vector<CachedPaper>> cachedPapers(const fs::path& root, std::stop_t
             else if (value->is_number_integer())
                 *target = value->dump();
         }
+        summaries.push_back(
+            paperSummary(root, entry).dump(-1, ' ', false, Json::error_handler_t::replace));
+    }
+    if (readStamp && settled(*readStamp))
+        syncCatalogCache(root, *readStamp, papers, damaged, summaries);
+    if (!abstracts) {
+        for (auto& row : papers)
+            row.abstractText.clear();
     }
     return papers;
 }
@@ -631,6 +647,98 @@ void finishPage(Json& page, SearchDetail detail) {
     }
 }
 
+namespace {
+// Hybrid FTS5 + YAMS semantic Reciprocal Rank Fusion (RRF) for local/offline search when
+// paperseed_yams_enabled is true and the yams binary is installed.
+void applyYamsHybridRrf(const SearchRequest& request, std::vector<CachedPaper>& papers) {
+    if (papers.empty() || request.query.empty() ||
+        std::getenv("PAPERBRIDGE_PROVIDER_FIXTURE_PORT") != nullptr)
+        return;
+    const auto* setting = findSetting("paperseed_yams_enabled");
+    if (!setting)
+        return;
+    const auto enabled = readSetting(*setting);
+    if (!enabled || !enabled->value || *enabled->value != "true" || !Yams::installed())
+        return;
+    const auto now = std::chrono::steady_clock::now();
+    if (request.stop.stop_requested() || now >= request.deadline)
+        return;
+    const Yams yams{request.stop, std::min(request.deadline, now + std::chrono::seconds(2))};
+    auto out = yams({"search", "--limit", "20", "--json", "--", request.query});
+    if (!out)
+        return;
+    const auto parsed = Json::parse(*out, nullptr, false);
+    if (parsed.is_discarded())
+        return;
+    const Json* list = nullptr;
+    if (parsed.is_array())
+        list = &parsed;
+    else if (parsed.is_object() && parsed.contains("results") && parsed.at("results").is_array())
+        list = &parsed.at("results");
+    else if (parsed.is_object() && parsed.contains("hits") && parsed.at("hits").is_array())
+        list = &parsed.at("hits");
+    if (!list || list->empty())
+        return;
+
+    std::unordered_map<std::string, std::size_t> yamsRankById;
+    std::size_t rank = 0;
+    for (const auto& item : *list) {
+        if (!item.is_object())
+            continue;
+        std::string paperId;
+        if (const auto m = item.find("metadata"); m != item.end() && m->is_object()) {
+            if (const auto pid = m->find("paperseed_id"); pid != m->end() && pid->is_string())
+                paperId = pid->get<std::string>();
+        }
+        if (paperId.empty()) {
+            if (const auto pid = item.find("paperseed_id"); pid != item.end() && pid->is_string())
+                paperId = pid->get<std::string>();
+        }
+        if (paperId.empty()) {
+            if (const auto p = item.find("path"); p != item.end() && p->is_string()) {
+                const auto stem = fs::path(p->get<std::string>()).stem().string();
+                if (stem.size() == 64 &&
+                    stem.find_first_not_of("0123456789abcdef") == std::string::npos)
+                    paperId = stem.substr(0, 12);
+            }
+        }
+        if (paperId.size() >= 12) {
+            ++rank;
+            yamsRankById.try_emplace(paperId.substr(0, 12), rank);
+        }
+    }
+    if (yamsRankById.empty())
+        return;
+
+    // Collect FTS5 rank order for RRF fusion.
+    std::vector<std::size_t> ftsIdx;
+    for (std::size_t i = 0; i < papers.size(); ++i)
+        if (papers[i].bodyMatch)
+            ftsIdx.push_back(i);
+    std::ranges::sort(ftsIdx, [&](std::size_t a, std::size_t b) {
+        return papers[a].bodyScore > papers[b].bodyScore;
+    });
+    std::unordered_map<std::size_t, std::size_t> ftsRank;
+    for (std::size_t i = 0; i < ftsIdx.size(); ++i)
+        ftsRank.emplace(ftsIdx[i], i + 1);
+
+    constexpr double kRrfK = 60.0;
+    constexpr double kMaxRrf = 2.0 / (kRrfK + 1.0);
+    for (std::size_t i = 0; i < papers.size(); ++i) {
+        auto& p = papers[i];
+        const auto it = yamsRankById.find(p.id);
+        if (it == yamsRankById.end())
+            continue;
+        double rrf = 1.0 / (kRrfK + static_cast<double>(it->second));
+        if (const auto fit = ftsRank.find(i); fit != ftsRank.end())
+            rrf += 1.0 / (kRrfK + static_cast<double>(fit->second));
+        const double fusedScore = 0.001 + 0.779 * std::clamp(rrf / kMaxRrf, 0.0, 1.0);
+        p.bodyMatch = true;
+        p.bodyScore = std::max(p.bodyScore, fusedScore);
+    }
+}
+} // namespace
+
 Outcome<Json> localSearch(const LocalPolicy& policy, const SearchRequest& request,
                           SearchDetail detail) try {
     if (request.expired())
@@ -642,6 +750,7 @@ Outcome<Json> localSearch(const LocalPolicy& policy, const SearchRequest& reques
         return std::unexpected(papers.error());
     if (auto matched = matchBodies(policy.corpus, request, *papers); !matched)
         return std::unexpected(matched.error());
+    applyYamsHybridRrf(request, *papers);
     auto page = searchCache(request, std::move(*papers));
     if (!page) {
         if (page.error() == SearchError::Cancelled)

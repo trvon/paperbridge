@@ -116,11 +116,18 @@ int showStatus(const LocalPolicy& policy, bool corpusOnly, bool online, bool jso
     const bool present = fs::exists(policy.corpus / "corpus.json");
     std::size_t count = 0, damaged = 0;
     if (present) {
-        auto catalog = loadCatalog(policy.corpus, &damaged);
-        if (!catalog) {
-            return report(catalog.error(), json);
+        if (const auto stats = readCachedCatalogStats(policy.corpus); stats) {
+            count = stats->count;
+            damaged = stats->damaged;
+        } else {
+            auto catalog = loadCatalog(policy.corpus, &damaged);
+            if (!catalog) {
+                return report(catalog.error(), json);
+            }
+            count = (*catalog)->size();
+            if (auto papers = cachedPapers(policy.corpus); papers)
+                static_cast<void>(papers);
         }
-        count = (*catalog)->size();
     }
     Json corpus{{"ready", present}, {"papers", count}};
     noteDamaged(corpus, damaged, json);
@@ -325,37 +332,64 @@ int addPaper(const LocalPolicy& policy, const Addition& input, bool setTitle, bo
 }
 
 int listPapers(const LocalPolicy& policy, std::size_t limit, std::size_t offset, bool json) {
-    Json rows = Json::array();
+    Json hits = Json::array();
+    std::size_t totalCount = 0;
     std::size_t damaged = 0;
     if (fs::exists(policy.corpus / "corpus.json")) {
-        auto catalog = loadCatalog(policy.corpus, &damaged);
-        if (!catalog)
-            return report(catalog.error(), json);
-        rows = **catalog;
+        if (auto cached = readCachedCatalogSummaries(policy.corpus, offset, limit, &totalCount,
+                                                     &damaged);
+            cached) {
+            bool parsedAll = true;
+            for (const auto& raw : *cached) {
+                auto parsed = Json::parse(raw, nullptr, false);
+                if (parsed.is_discarded() || !parsed.is_object()) {
+                    parsedAll = false;
+                    break;
+                }
+                hits.push_back(std::move(parsed));
+            }
+            if (!parsedAll) {
+                hits = Json::array();
+                auto catalog = loadCatalog(policy.corpus, &damaged);
+                if (!catalog)
+                    return report(catalog.error(), json);
+                const auto& rows = **catalog;
+                totalCount = rows.size();
+                for (auto n = offset; n < rows.size() && hits.size() < limit; ++n)
+                    hits.push_back(paperSummary(policy.corpus, rows.at(n)));
+            }
+        } else {
+            auto catalog = loadCatalog(policy.corpus, &damaged);
+            if (!catalog)
+                return report(catalog.error(), json);
+            const auto& rows = **catalog;
+            totalCount = rows.size();
+            for (auto n = offset; n < rows.size() && hits.size() < limit; ++n)
+                hits.push_back(paperSummary(policy.corpus, rows.at(n)));
+            if (auto papers = cachedPapers(policy.corpus); papers)
+                static_cast<void>(papers);
+        }
     }
-    Json hits = Json::array();
-    for (auto n = offset; n < rows.size() && hits.size() < limit; ++n)
-        hits.push_back(paperSummary(policy.corpus, rows.at(n)));
-    const auto end = std::min(rows.size(), offset) + hits.size();
+    const auto end = std::min(totalCount, offset) + hits.size();
     Json page = Json::object();
     noteDamaged(page, damaged, json);
     if (!json) {
         for (const auto& hit : hits)
             std::cout << hit.at("hit_id").get<std::string>() << "  "
                       << hit.at("title").get<std::string>() << '\n';
-        if (rows.empty())
+        if (totalCount == 0)
             std::cout << "No stored papers. Add one with papers add FILE.\n";
-        if (end < rows.size())
+        if (end < totalCount)
             std::cerr << "Continue with --offset " << end << '\n';
         return 0;
     }
     page.update({{"hits", std::move(hits)},
-                 {"total_count", rows.size()},
+                 {"total_count", totalCount},
                  {"count_kind", "exact"},
                  {"limit", limit},
                  {"offset", offset},
-                 {"has_more", end < rows.size()}});
-    if (end < rows.size())
+                 {"has_more", end < totalCount}});
+    if (end < totalCount)
         page["next_offset"] = end;
     std::cout << page << '\n';
     return 0;
@@ -583,10 +617,13 @@ int main(int argc, char** argv) {
     exported->add_option("ID", id, "One stored paper. Default: all");
     std::string format, exportOut;
     bool exportLink = false;
+    bool exportIncremental = false;
     exported->add_option("--format", format, "bibtex (default), json or grimmory")
         ->check(CLI::IsMember({"bibtex", "json", "grimmory"}));
     exported->add_option("--out", exportOut, "Output directory for --format grimmory");
     exported->add_flag("--link", exportLink, "Hard-link files instead of copying (--format grimmory)");
+    exported->add_flag("--incremental", exportIncremental,
+                       "Skip papers whose [<id>].pdf already exists in --out (--format grimmory)");
     auto* share = command(papers, "share", "Write a share manifest if the license allows it");
     target(share, storedId);
     bool checkOnly = false;
@@ -612,6 +649,20 @@ int main(int argc, char** argv) {
     mirrorDrain
         ->add_option("--limit", mirrorLimit, "Maximum queued papers to retry (default 50)")
         ->check(CLI::Range(1, 1000));
+    auto* seedRefs =
+        command(papers, "seed-refs", "Queue missing cited papers for a work into mirror-queue.jsonl");
+    std::string seedRefId;
+    std::size_t seedRefLimit = 25;
+    seedRefs->add_option("ID", seedRefId, "Stored paper ID, DOI, or arXiv ID")->required();
+    seedRefs->add_option("--limit", seedRefLimit, "Maximum missing refs to queue (default 25)")
+        ->check(CLI::Range(1, 200));
+    auto* enrich =
+        command(papers, "enrich", "Backfill missing authors/venue/year on stored papers via Crossref");
+    std::size_t enrichLimit = 20;
+    bool enrichDryRun = false;
+    enrich->add_option("--limit", enrichLimit, "Maximum incomplete papers to inspect (default 20)")
+        ->check(CLI::Range(1, 200));
+    enrich->add_flag("--dry-run", enrichDryRun, "Preview enrichable papers without modifying corpus.json");
 
     std::size_t citeLimit = 10, citeOffset = 0;
     bool citeRefresh = false;
@@ -702,7 +753,8 @@ int main(int argc, char** argv) {
     std::string root;
     for (auto* sub :
          {serve, status, search, check, open, quote, draft, list, add, remove, exported, share,
-          reindex, corpusStatus, verify, merge, mirrorStatus, mirrorDrain, links[0], links[1],
+          reindex, corpusStatus, verify, merge, mirrorStatus, mirrorDrain, seedRefs, enrich,
+          links[0], links[1],
           links[2], fetch.app(), read})
         sub->add_option("--corpus", root, "Corpus directory (default: the configured one)");
 
@@ -881,7 +933,8 @@ int main(int argc, char** argv) {
                     return refuse("papers export --format grimmory exports the full corpus; omit ID.");
                 if (exportOut.empty())
                     return refuse("Use --out DIR with --format grimmory.");
-                auto summary = exportGrimmoryTree(policy->corpus, exportOut, exportLink);
+                auto summary =
+                    exportGrimmoryTree(policy->corpus, exportOut, exportLink, exportIncremental);
                 if (!summary)
                     return report(summary.error(), json);
                 if (json)
@@ -892,9 +945,35 @@ int main(int argc, char** argv) {
                               << ") to " << summary->at("out").get<std::string>() << '\n';
                 return 0;
             }
-            if (!exportOut.empty() || exportLink)
-                return refuse("--out and --link require --format grimmory.");
+            if (!exportOut.empty() || exportLink || exportIncremental)
+                return refuse("--out, --link, and --incremental require --format grimmory.");
             return exportPapers(*policy, id, json || format == "json");
+        }
+        if (*seedRefs) {
+            auto seeded = seedPaperRefs(*policy, seedRefId, seedRefLimit);
+            if (!seeded)
+                return report(seeded.error(), json);
+            if (json)
+                std::cout << *seeded << '\n';
+            else
+                std::cout << "Queued " << seeded->at("queued").get<std::size_t>()
+                          << " missing references (" << seeded->at("already_cached").get<std::size_t>()
+                          << " already cached, " << seeded->at("candidates_found").get<std::size_t>()
+                          << " found).\n";
+            return 0;
+        }
+        if (*enrich) {
+            auto res = enrichCorpus(*policy, enrichLimit, enrichDryRun);
+            if (!res)
+                return report(res.error(), json);
+            if (json)
+                std::cout << *res << '\n';
+            else
+                std::cout << (enrichDryRun ? "Would enrich " : "Enriched ")
+                          << res->at("enriched").get<std::size_t>() << " of "
+                          << res->at("inspected").get<std::size_t>() << " inspected papers ("
+                          << res->at("failed").get<std::size_t>() << " failed).\n";
+            return 0;
         }
         if (*verify) {
             auto checked =

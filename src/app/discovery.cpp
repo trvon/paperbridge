@@ -15,7 +15,24 @@
 
 namespace paperbridge {
 namespace {
+bool isPureAscii(std::string_view input) noexcept {
+    for (unsigned char c : input) {
+        if (c == '\0' || c >= 0x80U)
+            return false;
+    }
+    return true;
+}
+
 std::string fold(const std::string& input) {
+    if (input.empty())
+        return {};
+    if (isPureAscii(input)) {
+        std::string out;
+        out.reserve(input.size());
+        for (unsigned char c : input)
+            out.push_back(static_cast<char>(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c));
+        return out;
+    }
     if (input.contains('\0')) {
         return {};
     }
@@ -25,6 +42,22 @@ std::string fold(const std::string& input) {
 }
 
 std::string words(const std::string& folded) {
+    if (folded.empty())
+        return {};
+    if (isPureAscii(folded)) {
+        std::string result;
+        result.reserve(folded.size());
+        for (unsigned char c : folded) {
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+                result.push_back(static_cast<char>(c));
+            } else if (!result.empty() && result.back() != ' ') {
+                result.push_back(' ');
+            }
+        }
+        if (!result.empty() && result.back() == ' ')
+            result.pop_back();
+        return result;
+    }
     std::string result;
     result.reserve(folded.size());
     for (std::size_t pos = 0; pos < folded.size();) {
@@ -202,9 +235,12 @@ std::expected<SearchPage, SearchError> searchCache(const SearchRequest& request,
         if (!planOpen({.hitId = hit, .paperId = {}}, metadata) || !ids.insert(paper.id).second) {
             return std::unexpected(SearchError::InvalidCatalog);
         }
-        paper.doi = normalizedDoi(paper.doi);
-        paper.arxivId = arxivKey(paper.arxivId);
-        paper.isbn = isbnKey(paper.isbn);
+        if (!paper.doi.empty())
+            paper.doi = normalizedDoi(paper.doi);
+        if (!paper.arxivId.empty())
+            paper.arxivId = arxivKey(paper.arxivId);
+        if (!paper.isbn.empty())
+            paper.isbn = isbnKey(paper.isbn);
         const auto title = words(fold(paper.title));
         const auto padded = ' ' + title + ' ';
         std::string kind;

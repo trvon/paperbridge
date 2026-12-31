@@ -1,9 +1,11 @@
 #include "pages.hpp"
 #include <nlohmann/json.hpp>
+#include <paperbridge/app/access.hpp>
 #include <paperbridge/app/corpus.hpp>
 #include <paperbridge/app/discovery.hpp>
 #include <paperbridge/app/identity.hpp>
 #include <paperbridge/app/import.hpp>
+#include <paperbridge/app/mirror.hpp>
 #include <paperbridge/app/pdf.hpp>
 #include <paperbridge/app/platform.hpp>
 #include <paperbridge/app/providers.hpp>
@@ -15,6 +17,7 @@
 #include <charconv>
 #include <chrono>
 #include <span>
+#include <thread>
 #include <unordered_set>
 #include <utf8proc.h>
 #include <vector>
@@ -453,8 +456,27 @@ Outcome<Json> verifyCorpus(const fs::path& root) try {
     Json missingFiles = Json::array();
     Json corruptFiles = Json::array();
     Json missingText = Json::array();
+    struct VerifyTask {
+        fs::path filesDir;
+        fs::path filesShard;
+        fs::path filePath;
+        fs::path textDir;
+        fs::path textShard;
+        fs::path textPath;
+        std::string hash;
+        bool checkText = false;
+    };
+    std::vector<VerifyTask> tasks;
+    tasks.reserve(rows.size());
     std::unordered_set<std::string> referencedFiles;
     std::unordered_set<std::string> referencedText;
+    std::vector<std::string> missingFilesVec;
+    std::vector<std::string> corruptFilesVec;
+    std::vector<std::string> missingTextVec;
+    const auto filesDir = root / "files";
+    const auto textDir = root / "text";
+    const bool filesDirIsLink = platform::isLink(filesDir);
+    const bool textDirIsLink = platform::isLink(textDir);
 
     for (const auto& row : rows) {
         const auto& paper = row.at("paper");
@@ -464,46 +486,113 @@ Outcome<Json> verifyCorpus(const fs::path& root) try {
         const auto id = paper.at("metadata").at("id").get<std::string>();
         const auto hash = file.value("hash", "");
         if (!isValidHash(hash) || id.size() != 12 || !hash.starts_with(id)) {
-            corruptFiles.push_back(hash.empty() ? id : hash);
+            corruptFilesVec.push_back(hash.empty() ? id : hash);
             continue;
         }
         const auto shard = hash.substr(0, 2);
         auto ext = fs::path(file.value("path", "")).extension().string();
         if (ext.empty())
             ext = ".pdf";
-        const auto filesDir = root / "files";
         const auto filesShard = filesDir / shard;
         const auto filePath = (filesShard / (hash + ext)).lexically_normal();
         referencedFiles.insert(filePath.string());
 
-        std::error_code statEc;
-        const auto status = fs::symlink_status(filePath, statEc);
-        if (platform::isLink(filesDir) || platform::isLink(filesShard)) {
-            corruptFiles.push_back(filePath.string());
-        } else if (statEc || status.type() == fs::file_type::not_found) {
-            missingFiles.push_back(filePath.string());
-        } else if (!fs::is_regular_file(status)) {
-            corruptFiles.push_back(filePath.string());
-        } else {
-            auto bytes = loadFile(filePath);
-            if (!bytes || contentHash(*bytes) != hash)
-                corruptFiles.push_back(filePath.string());
-            else
-                ++verified;
-        }
-
+        VerifyTask task;
+        task.filesDir = filesDir;
+        task.filesShard = filesShard;
+        task.filePath = filePath;
+        task.hash = hash;
         if (hasText(row)) {
-            const auto textDir = root / "text";
-            const auto textShard = textDir / shard;
-            const auto textPath = (textShard / (hash + ".txt")).lexically_normal();
-            referencedText.insert(textPath.string());
-            std::error_code textEc;
-            const auto textStatus = fs::symlink_status(textPath, textEc);
-            if (platform::isLink(textDir) || platform::isLink(textShard) || textEc ||
-                !fs::is_regular_file(textStatus))
-                missingText.push_back(textPath.string());
+            task.textDir = textDir;
+            task.textShard = textDir / shard;
+            task.textPath = (task.textShard / (hash + ".txt")).lexically_normal();
+            task.checkText = true;
+            referencedText.insert(task.textPath.string());
+        }
+        tasks.push_back(std::move(task));
+    }
+
+    struct WorkerOut {
+        std::size_t verified = 0;
+        std::vector<std::string> missingFiles;
+        std::vector<std::string> corruptFiles;
+        std::vector<std::string> missingText;
+    };
+    auto isSymlinkNoThrow = [](const fs::path& p) noexcept {
+        std::error_code ec;
+        const auto st = fs::symlink_status(p, ec);
+        return !ec && fs::is_symlink(st);
+    };
+    auto runSlice = [&](std::size_t begin, std::size_t end, WorkerOut& out) {
+        for (std::size_t i = begin; i < end; ++i) {
+            const auto& task = tasks[i];
+            try {
+                std::error_code statEc;
+                const auto status = fs::symlink_status(task.filePath, statEc);
+                if (filesDirIsLink || isSymlinkNoThrow(task.filesShard)) {
+                    out.corruptFiles.push_back(task.filePath.string());
+                } else if (statEc || status.type() == fs::file_type::not_found) {
+                    out.missingFiles.push_back(task.filePath.string());
+                } else if (!fs::is_regular_file(status)) {
+                    out.corruptFiles.push_back(task.filePath.string());
+                } else {
+                    auto bytes = loadFile(task.filePath);
+                    if (!bytes || contentHash(*bytes) != task.hash)
+                        out.corruptFiles.push_back(task.filePath.string());
+                    else
+                        ++out.verified;
+                }
+                if (task.checkText) {
+                    std::error_code textEc;
+                    const auto textStatus = fs::symlink_status(task.textPath, textEc);
+                    if (textDirIsLink || isSymlinkNoThrow(task.textShard) || textEc ||
+                        !fs::is_regular_file(textStatus))
+                        out.missingText.push_back(task.textPath.string());
+                }
+            } catch (...) {
+                out.corruptFiles.push_back(task.filePath.string());
+            }
+        }
+    };
+
+    const std::size_t hw = std::max<std::size_t>(1, std::thread::hardware_concurrency());
+    const std::size_t numWorkers =
+        tasks.size() < 16 ? 1 : std::min<std::size_t>({hw, 8uz, tasks.size() / 4});
+    std::vector<WorkerOut> workerOuts(numWorkers);
+    if (numWorkers == 1) {
+        runSlice(0, tasks.size(), workerOuts[0]);
+    } else {
+        std::vector<std::jthread> workers;
+        workers.reserve(numWorkers);
+        const std::size_t chunk = (tasks.size() + numWorkers - 1) / numWorkers;
+        for (std::size_t w = 0; w < numWorkers; ++w) {
+            const std::size_t begin = w * chunk;
+            const std::size_t end = std::min(tasks.size(), begin + chunk);
+            if (begin < end)
+                workers.emplace_back([&, begin, end, w] { runSlice(begin, end, workerOuts[w]); });
         }
     }
+    for (auto& out : workerOuts) {
+        verified += out.verified;
+        missingFilesVec.insert(missingFilesVec.end(),
+                               std::make_move_iterator(out.missingFiles.begin()),
+                               std::make_move_iterator(out.missingFiles.end()));
+        corruptFilesVec.insert(corruptFilesVec.end(),
+                               std::make_move_iterator(out.corruptFiles.begin()),
+                               std::make_move_iterator(out.corruptFiles.end()));
+        missingTextVec.insert(missingTextVec.end(),
+                              std::make_move_iterator(out.missingText.begin()),
+                              std::make_move_iterator(out.missingText.end()));
+    }
+    std::ranges::sort(missingFilesVec);
+    std::ranges::sort(corruptFilesVec);
+    std::ranges::sort(missingTextVec);
+    for (auto& s : missingFilesVec)
+        missingFiles.push_back(std::move(s));
+    for (auto& s : corruptFilesVec)
+        corruptFiles.push_back(std::move(s));
+    for (auto& s : missingTextVec)
+        missingText.push_back(std::move(s));
 
     std::vector<std::string> orphans;
     auto scanOrphans = [&](const char* subdir, const std::unordered_set<std::string>& referenced) {
@@ -673,6 +762,10 @@ Outcome<Json> repairCorpus(const fs::path& root) try {
     std::size_t prunedText = 0;
     std::size_t failed = 0;
 
+    const auto filesPrefix = filesBase.generic_string() + '/';
+    const auto textPrefix = textBase.generic_string() + '/';
+    std::vector<fs::path> fileOrphans;
+
     for (const auto& orphanVal : initial->at("orphan_files")) {
         const fs::path path(orphanVal.get<std::string>());
         if (platform::isLink(path)) {
@@ -686,7 +779,6 @@ Outcome<Json> repairCorpus(const fs::path& root) try {
 
         const auto normPath = path.lexically_normal();
         const auto normStr = normPath.generic_string();
-        const auto textPrefix = textBase.generic_string() + '/';
         if (normStr.starts_with(textPrefix)) {
             std::error_code rmEc;
             if (fs::remove(normPath, rmEc) && !rmEc)
@@ -695,56 +787,114 @@ Outcome<Json> repairCorpus(const fs::path& root) try {
                 ++failed;
             continue;
         }
-        const auto filesPrefix = filesBase.generic_string() + '/';
-        if (!normStr.starts_with(filesPrefix))
-            continue;
+        if (normStr.starts_with(filesPrefix))
+            fileOrphans.push_back(normPath);
+    }
 
-        auto bytes = loadFile(normPath);
-        if (!bytes || !pages::pdfProblem(*bytes).empty()) {
-            std::error_code rmEc;
-            if (fs::remove(normPath, rmEc) && !rmEc)
-                ++prunedInvalid;
-            else
+    enum class OrphanKind { LoadFailed, InvalidPdf, ValidPdf };
+    struct PreparedOrphan {
+        fs::path normPath;
+        OrphanKind kind = OrphanKind::LoadFailed;
+        std::string bytes;
+        std::string hash;
+        InferredMeta inferred;
+    };
+
+    const std::size_t hw = std::max<std::size_t>(1, std::thread::hardware_concurrency());
+    constexpr std::size_t kBatchSize = 8;
+    for (std::size_t batchStart = 0; batchStart < fileOrphans.size(); batchStart += kBatchSize) {
+        const std::size_t batchEnd = std::min(fileOrphans.size(), batchStart + kBatchSize);
+        const std::size_t batchCount = batchEnd - batchStart;
+        std::vector<PreparedOrphan> batch(batchCount);
+
+        auto prepareSlice = [&](std::size_t begin, std::size_t end) {
+            for (std::size_t i = begin; i < end; ++i) {
+                auto& slot = batch[i];
+                try {
+                    slot.normPath = fileOrphans[batchStart + i];
+                    auto bytes = loadFile(slot.normPath);
+                    if (!bytes) {
+                        slot.kind = OrphanKind::LoadFailed;
+                        continue;
+                    }
+                    if (!pages::pdfProblem(*bytes).empty()) {
+                        slot.kind = OrphanKind::InvalidPdf;
+                        continue;
+                    }
+                    slot.kind = OrphanKind::ValidPdf;
+                    slot.hash = contentHash(*bytes);
+                    std::string extractedText;
+                    if (auto textRes = extractPdf(*bytes, {}, Clock::now() + 10s); textRes)
+                        extractedText = std::move(*textRes);
+                    slot.inferred = inferMetadataFromText(extractedText, slot.hash.substr(0, 12));
+                    slot.bytes = std::move(*bytes);
+                } catch (...) {
+                    slot.kind = OrphanKind::LoadFailed;
+                    slot.bytes.clear();
+                }
+            }
+        };
+
+        const std::size_t numWorkers =
+            batchCount < 2 ? 1 : std::min<std::size_t>({hw, 8uz, batchCount});
+        if (numWorkers == 1) {
+            prepareSlice(0, batchCount);
+        } else {
+            std::vector<std::jthread> workers;
+            workers.reserve(numWorkers);
+            const std::size_t chunk = (batchCount + numWorkers - 1) / numWorkers;
+            for (std::size_t w = 0; w < numWorkers; ++w) {
+                const std::size_t b = w * chunk;
+                const std::size_t e = std::min(batchCount, b + chunk);
+                if (b < e)
+                    workers.emplace_back([&, b, e] { prepareSlice(b, e); });
+            }
+        }
+
+        for (auto& slot : batch) {
+            if (slot.kind == OrphanKind::LoadFailed) {
                 ++failed;
-            continue;
-        }
-
-        const auto hash = contentHash(*bytes);
-        const auto shortId = hash.substr(0, 12);
-        std::string extractedText;
-        if (auto textRes = extractPdf(*bytes, {}, Clock::now() + 10s); textRes)
-            extractedText = std::move(*textRes);
-        const auto inferred = inferMetadataFromText(extractedText, shortId);
-
-        ImportRequest req;
-        req.bytes = std::move(*bytes);
-        req.name = "paper.pdf";
-        req.metadata["title"] = inferred.title;
-        req.metadata["license"] = "unknown";
-        if (!inferred.arxivId.empty())
-            req.metadata["arxiv_id"] = inferred.arxivId;
-        if (!inferred.doi.empty())
-            req.metadata["doi"] = inferred.doi;
-        req.fulltext = true;
-        req.deadline = Clock::now() + 20s;
-
-        auto saved = importPaper(root, req);
-        if (!saved) {
-            req.fulltext = false;
+                continue;
+            }
+            if (slot.kind == OrphanKind::InvalidPdf) {
+                std::error_code rmEc;
+                if (fs::remove(slot.normPath, rmEc) && !rmEc)
+                    ++prunedInvalid;
+                else
+                    ++failed;
+                continue;
+            }
+            ImportRequest req;
+            req.bytes = std::move(slot.bytes);
+            req.name = "paper.pdf";
+            req.metadata["title"] = slot.inferred.title;
+            req.metadata["license"] = "unknown";
+            if (!slot.inferred.arxivId.empty())
+                req.metadata["arxiv_id"] = slot.inferred.arxivId;
+            if (!slot.inferred.doi.empty())
+                req.metadata["doi"] = slot.inferred.doi;
+            req.fulltext = true;
             req.deadline = Clock::now() + 20s;
-            saved = importPaper(root, req);
+
+            auto saved = importPaper(root, req);
+            if (!saved) {
+                req.fulltext = false;
+                req.deadline = Clock::now() + 20s;
+                saved = importPaper(root, req);
+            }
+            if (!saved) {
+                ++failed;
+                continue;
+            }
+            const auto canonicalPath =
+                (root / "files" / slot.hash.substr(0, 2) / (slot.hash + ".pdf"))
+                    .lexically_normal();
+            if (slot.normPath != canonicalPath) {
+                std::error_code rmEc;
+                fs::remove(slot.normPath, rmEc);
+            }
+            ++recovered;
         }
-        if (!saved) {
-            ++failed;
-            continue;
-        }
-        const auto canonicalPath =
-            (root / "files" / hash.substr(0, 2) / (hash + ".pdf")).lexically_normal();
-        if (normPath != canonicalPath) {
-            std::error_code rmEc;
-            fs::remove(normPath, rmEc);
-        }
-        ++recovered;
     }
 
     if (recovered > 0)
@@ -764,7 +914,8 @@ Outcome<Json> repairCorpus(const fs::path& root) try {
     return std::unexpected(kInvalidCorpus);
 }
 
-Outcome<Json> exportGrimmoryTree(const fs::path& root, const fs::path& outDir, bool hardlink) try {
+Outcome<Json> exportGrimmoryTree(const fs::path& root, const fs::path& outDir, bool hardlink,
+                                 bool incremental) try {
     Json rows = Json::array();
     std::error_code existsEc;
     if (fs::exists(root / "corpus.json", existsEc) && !existsEc) {
@@ -786,6 +937,28 @@ Outcome<Json> exportGrimmoryTree(const fs::path& root, const fs::path& outDir, b
     if (platform::isLink(filesRoot))
         return std::unexpected(kInvalidCorpus);
 
+    std::unordered_set<std::string> existingIds;
+    if (incremental) {
+        std::error_code iterEc;
+        for (fs::recursive_directory_iterator it(
+                 outDir, fs::directory_options::skip_permission_denied, iterEc),
+             end;
+             !iterEc && it != end; it.increment(iterEc)) {
+            std::error_code stEc;
+            const auto st = fs::symlink_status(it->path(), stEc);
+            if (stEc || !fs::is_regular_file(st))
+                continue;
+            const auto fname = it->path().filename().string();
+            // Match trailing "[<12-hex-id>].pdf"
+            if (fname.size() >= 18 && fname.ends_with("].pdf") &&
+                fname[fname.size() - 18] == '[') {
+                const auto candidate = fname.substr(fname.size() - 17, 12);
+                if (candidate.find_first_not_of("0123456789abcdef") == std::string::npos)
+                    existingIds.insert(candidate);
+            }
+        }
+    }
+
     std::size_t exportedCount = 0;
     std::size_t skippedCount = 0;
 
@@ -793,6 +966,10 @@ Outcome<Json> exportGrimmoryTree(const fs::path& root, const fs::path& outDir, b
         const auto& paper = row.at("paper");
         const auto& metadata = paper.at("metadata");
         const auto id = metadata.at("id").get<std::string>();
+        if (incremental && existingIds.contains(id)) {
+            ++skippedCount;
+            continue;
+        }
         if (!paper.contains("file") || !paper.at("file").is_object()) {
             ++skippedCount;
             continue;
@@ -967,6 +1144,283 @@ Outcome<Json> mergeCorpus(const fs::path& dstRoot, const fs::path& srcRoot) try 
         {"merged", mergedCount},
         {"skipped", skippedCount},
         {"errors", errorCount},
+    };
+} catch (const Json::exception&) {
+    return std::unexpected(kInvalidCorpus);
+}
+
+Outcome<Json> seedPaperRefs(const LocalPolicy& policy, std::string_view id, std::size_t limit,
+                            std::stop_token stop) try {
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+
+    std::string hitId(id);
+    std::string localText;
+    if (auto row = findPaper(policy.corpus, id)) {
+        const auto& paper = row->at("paper");
+        const auto& meta = paper.at("metadata");
+        if (const auto doi = text(meta, {"doi"}); !doi.empty())
+            hitId = "doi:" + doi;
+        else if (const auto ax = text(meta, {"arxiv_id"}); !ax.empty())
+            hitId = "arxiv:" + ax;
+        else
+            hitId = "paperseed:" + meta.at("id").get<std::string>();
+        if (hasText(*row) && paper.contains("file")) {
+            const auto hash = paper.at("file").value("hash", "");
+            const auto pid = meta.at("id").get<std::string>();
+            if (auto loaded = loadText(policy.corpus, pid, hash); loaded)
+                localText = std::move(*loaded);
+        }
+    }
+
+    std::vector<Json> candidates;
+    std::unordered_set<std::string> seenKeys;
+    auto pushCandidate = [&](Json candidate, const std::string& dedupKey) {
+        if (dedupKey.empty() || !seenKeys.insert(dedupKey).second)
+            return;
+        candidates.push_back(std::move(candidate));
+    };
+
+    // 1. Walk citegraph.sqlite (works offline!) + optional online refs if enabled.
+    const Json citeArgs = {
+        {"direction", "refs"},
+        {"hit_id", hitId},
+        {"limit", std::min<std::size_t>(limit * 2, 100)},
+        {"offset", 0},
+        {"refresh", false},
+    };
+    if (auto refs = citations(policy, citeArgs, {stop, Clock::now() + 20s}); refs &&
+        refs->contains("hits") && refs->at("hits").is_array()) {
+        for (const auto& hit : refs->at("hits")) {
+            if (!hit.is_object())
+                continue;
+            const auto& ids = hit.contains("ids") && hit.at("ids").is_object() ? hit.at("ids")
+                                                                               : Json::object();
+            const auto doi = normalizedDoi(text(ids, {"doi"}));
+            const auto ax = arxivId(text(ids, {"arxiv"}));
+            if (doi.empty() && ax.empty() && !hit.contains("oa_pdf_url"))
+                continue;
+            const std::string key = !doi.empty() ? "doi:" + doi
+                                    : !ax.empty() ? "arxiv:" + ax
+                                                  : text(hit, {"hit_id"});
+            Json qHit = hit;
+            if (text(qHit, {"hit_id"}).empty())
+                qHit["hit_id"] = key;
+            if (text(qHit, {"title"}).empty())
+                qHit["title"] = key;
+            pushCandidate(std::move(qHit), key);
+        }
+    }
+
+    // 2. Scan the References tail (last 35%) of local fulltext for arXiv IDs and DOIs.
+    if (!localText.empty()) {
+        const std::size_t tailStart =
+            localText.size() > 4096 ? (localText.size() * 65) / 100 : 0;
+        const std::string_view tail(localText.data() + tailStart, localText.size() - tailStart);
+
+        // arXiv:NNNN.NNNNN
+        for (std::size_t pos = 0; pos + 15 <= tail.size(); ++pos) {
+            if ((tail[pos] == 'a' || tail[pos] == 'A') &&
+                (tail[pos + 1] == 'r' || tail[pos + 1] == 'R') &&
+                (tail[pos + 2] == 'x' || tail[pos + 2] == 'X') &&
+                (tail[pos + 3] == 'i' || tail[pos + 3] == 'I') &&
+                (tail[pos + 4] == 'v' || tail[pos + 4] == 'V') && tail[pos + 5] == ':') {
+                std::size_t s = pos + 6;
+                while (s < tail.size() && tail[s] == ' ')
+                    ++s;
+                std::size_t e = s;
+                while (e < tail.size() &&
+                       (std::isdigit(static_cast<unsigned char>(tail[e])) || tail[e] == '.' ||
+                        tail[e] == 'v' || tail[e] == 'V'))
+                    ++e;
+                if (const auto ax = arxivId(tail.substr(s, e - s)); !ax.empty()) {
+                    const std::string key = "arxiv:" + ax;
+                    pushCandidate(Json{{"hit_id", key},
+                                       {"title", "arXiv:" + ax},
+                                       {"ids", {{"arxiv", ax}}}},
+                                  key);
+                }
+                pos = e;
+            }
+        }
+        // DOIs (10.NNNN/...)
+        for (std::size_t pos = tail.find("10."); pos != tail.npos; pos = tail.find("10.", pos + 3)) {
+            if (pos > 0 && std::isalnum(static_cast<unsigned char>(tail[pos - 1])))
+                continue;
+            std::size_t e = pos + 3;
+            while (e < tail.size() && std::isdigit(static_cast<unsigned char>(tail[e])))
+                ++e;
+            if (e - (pos + 3) < 4 || e >= tail.size() || tail[e] != '/')
+                continue;
+            ++e;
+            while (e < tail.size()) {
+                const unsigned char c = static_cast<unsigned char>(tail[e]);
+                if (c <= 0x20 || c >= 0x7F ||
+                    std::string_view("<>\"'{}|\\^`[]()").contains(static_cast<char>(c)))
+                    break;
+                ++e;
+            }
+            auto cand = std::string(tail.substr(pos, e - pos));
+            while (!cand.empty() && std::string_view(".,;:").contains(cand.back()))
+                cand.pop_back();
+            if (const auto norm = normalizedDoi(cand); !norm.empty()) {
+                const std::string key = "doi:" + norm;
+                pushCandidate(Json{{"hit_id", key}, {"title", norm}, {"ids", {{"doi", norm}}}},
+                              key);
+            }
+        }
+    }
+
+    std::size_t queued = 0;
+    std::size_t alreadyCached = 0;
+    for (const auto& candidate : candidates) {
+        if (stop.stop_requested())
+            return std::unexpected(kCancelled);
+        if (queued >= limit)
+            break;
+        const auto& ids = candidate.contains("ids") && candidate.at("ids").is_object()
+                              ? candidate.at("ids")
+                              : Json::object();
+        const auto doi = text(ids, {"doi"});
+        const auto ax = text(ids, {"arxiv"});
+        if ((!doi.empty() && findPaper(policy.corpus, doi)) ||
+            (!ax.empty() && findPaper(policy.corpus, "arxiv:" + ax))) {
+            ++alreadyCached;
+            continue;
+        }
+        enqueueMirrorRetry(policy.corpus, candidate, "seed_refs");
+        ++queued;
+    }
+
+    return Json{
+        {"seed", std::string(id)},
+        {"candidates_found", candidates.size()},
+        {"already_cached", alreadyCached},
+        {"queued", queued},
+    };
+} catch (const Json::exception&) {
+    return std::unexpected(kInvalidCorpus);
+}
+
+Outcome<Json> enrichCorpus(const LocalPolicy& policy, std::size_t limit, bool dryRun,
+                           std::stop_token stop) try {
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+
+    if (offlineMode() || !permitted(Permission::Providers))
+        return std::unexpected(Failure{
+            "provider_disabled",
+            "External providers are disabled. Enable providers and disable offline_mode to enrich "
+            "stored metadata."});
+
+    std::error_code existsEc;
+    if (!fs::exists(policy.corpus / "corpus.json", existsEc) || existsEc)
+        return Json{{"inspected", 0}, {"enriched", 0}, {"unchanged", 0},
+                    {"failed", 0},    {"dry_run", dryRun}};
+
+    auto catalog = loadCatalog(policy.corpus);
+    if (!catalog)
+        return std::unexpected(catalog.error());
+
+    std::size_t inspected = 0;
+    std::size_t enriched = 0;
+    std::size_t unchanged = 0;
+    std::size_t failed = 0;
+
+    for (const auto& row : **catalog) {
+        if (stop.stop_requested())
+            return std::unexpected(kCancelled);
+        if (inspected >= limit)
+            break;
+        const auto& paper = row.at("paper");
+        const auto& meta = paper.at("metadata");
+        const auto curTitle = text(meta, {"title"});
+        const auto curAuthors = names(meta);
+        const bool hasYear = meta.contains("year") && !meta.at("year").is_null();
+        const bool hasVenue = !text(meta, {"venue"}).empty();
+        const bool needsEnrich = curAuthors.empty() || !hasYear || !hasVenue ||
+                                 curTitle.starts_with("Recovered paper ");
+        if (!needsEnrich)
+            continue;
+
+        auto lookupDoi = normalizedDoi(text(meta, {"doi"}));
+        const auto ax = arxivId(text(meta, {"arxiv_id"}));
+        if (lookupDoi.empty() && !ax.empty())
+            lookupDoi = normalizedDoi("10.48550/arXiv." + ax);
+        if (lookupDoi.empty())
+            continue;
+
+        ++inspected;
+        auto resolved = resolveDoi(lookupDoi, {stop, Clock::now() + 15s});
+        if (!resolved || !resolved->is_object() || text(*resolved, {"source"}) == "paperseed") {
+            ++failed;
+            continue;
+        }
+        const auto& rec = *resolved;
+        nlohmann::ordered_json patch = nlohmann::ordered_json::object();
+        if (const auto t = text(rec, {"title"});
+            !t.empty() && (curTitle.empty() || curTitle.starts_with("Recovered paper ")))
+            patch["title"] = t;
+        if (curAuthors.empty() && rec.contains("authors") && rec.at("authors").is_array() &&
+            !rec.at("authors").empty())
+            patch["authors"] = nlohmann::ordered_json::parse(rec.at("authors").dump());
+        if (!hasYear) {
+            if (rec.contains("year") && rec.at("year").is_number_integer()) {
+                patch["year"] = rec.at("year").get<int>();
+            } else {
+                const auto yStr = text(rec, {"year", "published"});
+                int y = 0;
+                if (yStr.size() >= 4 &&
+                    std::from_chars(yStr.data(), yStr.data() + 4, y).ec == std::errc{} &&
+                    y >= 1000 && y <= 2999)
+                    patch["year"] = y;
+            }
+        }
+        if (!hasVenue) {
+            if (const auto v = text(rec, {"venue", "container_title"}); !v.empty())
+                patch["venue"] = v;
+        }
+        if (text(meta, {"doi"}).empty())
+            patch["doi"] = lookupDoi;
+
+        if (patch.empty()) {
+            ++unchanged;
+            continue;
+        }
+        if (dryRun) {
+            ++enriched;
+            continue;
+        }
+        if (!paper.contains("file") || !paper.at("file").is_object()) {
+            ++failed;
+            continue;
+        }
+        const auto id = meta.at("id").get<std::string>();
+        const auto hash = paper.at("file").value("hash", "");
+        auto pdfBytes = loadPdf(policy.corpus, id, hash);
+        if (!pdfBytes) {
+            ++failed;
+            continue;
+        }
+        ImportRequest req{};
+        req.bytes = std::move(*pdfBytes);
+        req.name = "paper.pdf";
+        req.metadata = std::move(patch);
+        req.fulltext = false;
+        req.stop = stop;
+        req.deadline = Clock::now() + 20s;
+        if (auto saved = importPaper(policy.corpus, req); saved)
+            ++enriched;
+        else
+            ++failed;
+    }
+
+    return Json{
+        {"inspected", inspected},
+        {"enriched", enriched},
+        {"unchanged", unchanged},
+        {"failed", failed},
+        {"dry_run", dryRun},
     };
 } catch (const Json::exception&) {
     return std::unexpected(kInvalidCorpus);
