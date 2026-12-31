@@ -47,6 +47,15 @@
 
 * Bump `quick-xml` to 0.41 (RUSTSEC-2026-0194 / 0195)
 
+## [3.1.0](https://github.com/trvon/paperbridge/compare/v3.0.0...v3.1.0) (2026-12-31)
+
+
+### Features
+
+* add indexed SQLite paper lookup, search filters/sorting, and papers stats ([#90](https://github.com/trvon/paperbridge/issues/90)) ([5d11c39](https://github.com/trvon/paperbridge/commit/5d11c39f054c998cf4de9ff8395105eade8bd3a6))
+* optimize local corpus ops and add offline research workflows ([#87](https://github.com/trvon/paperbridge/issues/87)) ([596199a](https://github.com/trvon/paperbridge/commit/596199ade4001a713401ce75ffc97d5da941d53b))
+* parallelize local search and add snippets, bibtex --out, and concurrent enrich ([#89](https://github.com/trvon/paperbridge/issues/89)) ([658cd34](https://github.com/trvon/paperbridge/commit/658cd34e4d7f498caba12bf28da91a5ea87e7a7b))
+
 ## [3.0.0](https://github.com/trvon/paperbridge/compare/v2.5.0...v3.0.0) (2026-12-29)
 
 
