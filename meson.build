@@ -73,7 +73,7 @@ threads_dep = dependency('threads')
 toml_dep = dependency('tomlplusplus', version: '>=3.4', include_type: 'system')
 json_dep = dependency('nlohmann_json', include_type: 'system')
 
-storage = static_library('paperbridge-storage', platform, 'src/app/policy.cpp', 'src/app/settings.cpp', 'src/app/corpus.cpp', 'src/app/import.cpp', 'src/app/pdf.cpp',
+storage = static_library('paperbridge-storage', platform, 'src/app/policy.cpp', 'src/app/settings.cpp', 'src/app/corpus.cpp', 'src/app/import.cpp', 'src/app/pdf.cpp', 'src/app/identity.cpp',
   gnu_symbol_visibility: 'hidden',
   dependencies: [platform_libraries, core_dep, threads_dep, sqlite3_dep, blake3_dep, curl_dep, toml_dep, json_dep])
 storage_dep = declare_dependency(link_with: storage, include_directories: headers,
@@ -84,7 +84,7 @@ schemas_lib = static_library('paperbridge-schemas', contract, 'src/cli/schemas.c
   dependencies: [core_dep, json_dep])
 
 candidate = executable('paperbridge-cpp', 'src/cli/main.cpp', 'src/cli/console.cpp', 'src/cli/changes.cpp', 'src/cli/config.cpp', 'src/cli/browser.cpp', 'src/cli/fetch.cpp', 'src/cli/completions.cpp', 'src/cli/update.cpp', 'src/cli/mcp.cpp', 'src/app/records.cpp', 'src/app/fetch.cpp', 'src/app/pages.cpp', 'src/app/devtools.cpp', 'src/app/browser.cpp',
-  'src/app/transfer.cpp', 'src/app/grimmory.cpp', 'src/app/library.cpp', 'src/app/providers.cpp', 'src/app/doi.cpp', 'src/app/bibliographic.cpp', 'src/app/scholarly.cpp', 'src/app/catalogs.cpp', 'src/app/keyed.cpp', 'src/app/external.cpp', 'src/app/research.cpp', 'src/app/workspace.cpp', 'src/app/yams.cpp', 'src/app/mirror.cpp', 'src/app/structure.cpp', 'src/app/grobid.cpp', 'src/app/scaffold.cpp', 'src/app/readaloud.cpp', 'src/app/access.cpp', 'src/app/citations.cpp', 'src/app/citegraph.cpp', 'src/app/writes.cpp', 'src/app/identity.cpp', 'src/app/remote_document.cpp', 'src/app/pdftext.cpp', windows_res,
+  'src/app/transfer.cpp', 'src/app/grimmory.cpp', 'src/app/library.cpp', 'src/app/providers.cpp', 'src/app/doi.cpp', 'src/app/bibliographic.cpp', 'src/app/scholarly.cpp', 'src/app/catalogs.cpp', 'src/app/keyed.cpp', 'src/app/external.cpp', 'src/app/research.cpp', 'src/app/workspace.cpp', 'src/app/yams.cpp', 'src/app/mirror.cpp', 'src/app/structure.cpp', 'src/app/grobid.cpp', 'src/app/scaffold.cpp', 'src/app/readaloud.cpp', 'src/app/access.cpp', 'src/app/citations.cpp', 'src/app/citegraph.cpp', 'src/app/writes.cpp', 'src/app/remote_document.cpp', 'src/app/pdftext.cpp', windows_res,
   install: true,
   install_tag: 'runtime',
   gnu_symbol_visibility: 'hidden',
