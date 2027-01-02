@@ -4,12 +4,16 @@
 #include <paperbridge/app/outcome.hpp>
 #include <paperbridge/app/platform.hpp>
 
+#include <cstddef>
 #include <filesystem>
 #include <limits>
+#include <map>
 #include <optional>
 #include <span>
 #include <stop_token>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace paperbridge {
@@ -20,6 +24,22 @@ inline constexpr Failure kInvalidCorpus{"invalid_corpus",
 struct CatalogStats {
     std::size_t count = 0;
     std::size_t damaged = 0;
+};
+
+struct CachedCorpusStats {
+    std::size_t papers = 0;
+    std::size_t withPdf = 0;
+    std::size_t withFullText = 0;
+    std::size_t withYams = 0;
+    std::size_t withDoi = 0;
+    std::size_t withArxiv = 0;
+    std::size_t withAuthors = 0;
+    std::size_t withVenue = 0;
+    std::size_t withYear = 0;
+    std::size_t incompleteMetadata = 0;
+    std::size_t damaged = 0;
+    std::map<std::string, std::size_t> years;
+    std::vector<std::pair<std::string, std::size_t>> topVenues;
 };
 
 enum class CatalogRowStatus { Found, NotFound, Ambiguous };
@@ -56,6 +76,8 @@ struct CatalogRowLookup {
 // corpus.json).
 [[nodiscard]] std::optional<CatalogStats>
 readCachedCatalogStats(const std::filesystem::path& root);
+[[nodiscard]] std::optional<CachedCorpusStats>
+readCachedCatalogCorpusStats(const std::filesystem::path& root);
 [[nodiscard]] std::optional<std::vector<std::string>>
 readCachedCatalogSummaries(const std::filesystem::path& root, std::size_t offset, std::size_t limit,
                            std::size_t* totalOut = nullptr, std::size_t* damagedOut = nullptr);

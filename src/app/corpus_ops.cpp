@@ -18,11 +18,17 @@
 #include <charconv>
 #include <chrono>
 #include <map>
+#include <memory>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utf8proc.h>
 #include <vector>
+
+#ifndef _WIN32
+#include <dirent.h>
+#include <sys/stat.h>
+#endif
 
 namespace paperbridge {
 namespace {
@@ -189,6 +195,87 @@ InferredMeta inferMetadataFromText(std::string_view fulltext, std::string_view f
         out.title = "Recovered paper " + std::string(fallbackId);
     return out;
 }
+std::uint64_t fileBytes(const fs::path& p) {
+#ifndef _WIN32
+    struct stat st{};
+    if (::lstat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0)
+        return 0;
+    return static_cast<std::uint64_t>(st.st_size);
+#else
+    std::error_code ec;
+    const auto st = fs::symlink_status(p, ec);
+    if (ec || !fs::is_regular_file(st))
+        return 0;
+    const auto sz = fs::file_size(p, ec);
+    return ec ? 0 : sz;
+#endif
+}
+
+std::uint64_t dirBytes(const fs::path& dir) {
+#ifndef _WIN32
+    struct stat rootSt{};
+    if (::lstat(dir.c_str(), &rootSt) != 0 || !S_ISDIR(rootSt.st_mode))
+        return 0;
+    std::uint64_t total = 0;
+    std::vector<std::string> stack;
+    stack.push_back(dir.string());
+    while (!stack.empty()) {
+        std::string current = std::move(stack.back());
+        stack.pop_back();
+        std::unique_ptr<DIR, decltype(&::closedir)> dp(::opendir(current.c_str()), ::closedir);
+        if (!dp)
+            continue;
+        while (const struct dirent* ent = ::readdir(dp.get())) {
+            const std::string_view name(ent->d_name);
+            if (name == "." || name == "..")
+                continue;
+#ifdef DT_LNK
+            if (ent->d_type == DT_LNK)
+                continue;
+#endif
+            std::string child;
+            child.reserve(current.size() + 1 + name.size());
+            child.append(current);
+            if (!child.empty() && child.back() != '/')
+                child.push_back('/');
+            child.append(name);
+#ifdef DT_DIR
+            if (ent->d_type == DT_DIR) {
+                stack.push_back(std::move(child));
+                continue;
+            }
+#endif
+            struct stat st{};
+            if (::lstat(child.c_str(), &st) != 0)
+                continue;
+            if (S_ISREG(st.st_mode)) {
+                if (st.st_size > 0)
+                    total += static_cast<std::uint64_t>(st.st_size);
+            } else if (S_ISDIR(st.st_mode)) {
+                stack.push_back(std::move(child));
+            }
+        }
+    }
+    return total;
+#else
+    std::error_code ec;
+    if (!fs::is_directory(fs::symlink_status(dir, ec)) || ec)
+        return 0;
+    std::uint64_t total = 0;
+    fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
+    for (const auto end = fs::recursive_directory_iterator{}; !ec && it != end; it.increment(ec)) {
+        std::error_code stEc;
+        const auto st = it->symlink_status(stEc);
+        if (!stEc && fs::is_regular_file(st)) {
+            const auto sz = it->file_size(stEc);
+            if (!stEc)
+                total += sz;
+        }
+    }
+    return total;
+#endif
+}
+
 } // namespace
 
 Outcome<Json> verifyCorpus(const fs::path& root) try {
@@ -1131,111 +1218,102 @@ Outcome<Json> enrichCorpus(const LocalPolicy& policy, std::size_t limit, bool dr
 }
 
 Outcome<Json> corpusStats(const fs::path& root) try {
-    std::vector<CachedPaper> papers;
-    std::size_t damaged = 0;
     std::error_code existsEc;
-    if (fs::exists(root / "corpus.json", existsEc) && !existsEc) {
-        auto loaded = cachedPapers(root, {}, false, &damaged);
+    const bool hasCorpusJson = fs::exists(root / "corpus.json", existsEc) && !existsEc;
+
+    std::uint64_t filesBytes = 0;
+    std::uint64_t textBytes = 0;
+    std::optional<CachedCorpusStats> cached;
+    {
+        std::jthread filesWorker([filesDir = root / "files", &filesBytes] {
+            try {
+                filesBytes = dirBytes(filesDir);
+            } catch (...) {
+                filesBytes = 0;
+            }
+        });
+        std::jthread textWorker([textDir = root / "text", &textBytes] {
+            try {
+                textBytes = dirBytes(textDir);
+            } catch (...) {
+                textBytes = 0;
+            }
+        });
+        if (hasCorpusJson)
+            cached = readCachedCatalogCorpusStats(root);
+    }
+
+    CachedCorpusStats stats{};
+    if (cached) {
+        stats = std::move(*cached);
+    } else if (hasCorpusJson) {
+        auto loaded = cachedPapers(root, {}, false, &stats.damaged);
         if (!loaded)
             return std::unexpected(loaded.error());
-        papers = std::move(*loaded);
-    }
-
-    std::size_t withPdf = 0, withFullText = 0, withYams = 0;
-    std::size_t withDoi = 0, withArxiv = 0, withAuthors = 0, withVenue = 0, withYear = 0;
-    std::size_t incompleteMetadata = 0;
-    std::map<std::string, std::size_t> yearCounts;
-    std::unordered_map<std::string, std::size_t> venueCounts;
-
-    for (const auto& p : papers) {
-        if (p.pdf)
-            ++withPdf;
-        if (p.fullText)
-            ++withFullText;
-        if (p.yams)
-            ++withYams;
-        if (!p.doi.empty())
-            ++withDoi;
-        if (!p.arxivId.empty())
-            ++withArxiv;
-        if (!p.authors.empty())
-            ++withAuthors;
-        if (!p.venue.empty()) {
-            ++withVenue;
-            ++venueCounts[p.venue];
-        }
-        bool hasValidYear = false;
-        if (p.year.size() >= 4) {
-            int y = 0;
-            if (std::from_chars(p.year.data(), p.year.data() + 4, y).ec == std::errc{} &&
-                y >= 1000 && y <= 2999) {
-                ++withYear;
-                ++yearCounts[p.year.substr(0, 4)];
-                hasValidYear = true;
+        const auto& papers = *loaded;
+        stats.papers = papers.size();
+        std::unordered_map<std::string, std::size_t> venueCounts;
+        for (const auto& p : papers) {
+            if (p.pdf)
+                ++stats.withPdf;
+            if (p.fullText)
+                ++stats.withFullText;
+            if (p.yams)
+                ++stats.withYams;
+            if (!p.doi.empty())
+                ++stats.withDoi;
+            if (!p.arxivId.empty())
+                ++stats.withArxiv;
+            if (!p.authors.empty())
+                ++stats.withAuthors;
+            if (!p.venue.empty()) {
+                ++stats.withVenue;
+                ++venueCounts[p.venue];
             }
+            bool hasValidYear = false;
+            if (p.year.size() >= 4) {
+                int y = 0;
+                if (std::from_chars(p.year.data(), p.year.data() + 4, y).ec == std::errc{} &&
+                    y >= 1000 && y <= 2999) {
+                    ++stats.withYear;
+                    ++stats.years[p.year.substr(0, 4)];
+                    hasValidYear = true;
+                }
+            }
+            if (p.authors.empty() || !hasValidYear || p.venue.empty() ||
+                p.title.starts_with("Recovered paper "))
+                ++stats.incompleteMetadata;
         }
-        if (p.authors.empty() || !hasValidYear || p.venue.empty() ||
-            p.title.starts_with("Recovered paper "))
-            ++incompleteMetadata;
+        stats.topVenues.assign(venueCounts.begin(), venueCounts.end());
+        std::ranges::sort(stats.topVenues, [](const auto& a, const auto& b) {
+            return a.second != b.second ? a.second > b.second : a.first < b.first;
+        });
+        if (stats.topVenues.size() > 10)
+            stats.topVenues.resize(10);
     }
 
-    std::vector<std::pair<std::string, std::size_t>> venues(venueCounts.begin(), venueCounts.end());
-    std::ranges::sort(venues, [](const auto& a, const auto& b) {
-        return a.second != b.second ? a.second > b.second : a.first < b.first;
-    });
-    if (venues.size() > 10)
-        venues.resize(10);
     Json topVenues = Json::array();
-    for (const auto& [name, count] : venues)
+    for (const auto& [name, count] : stats.topVenues)
         topVenues.push_back({{"venue", name}, {"count", count}});
 
     Json yearsJson = Json::object();
-    for (const auto& [yr, count] : yearCounts)
+    for (const auto& [yr, count] : stats.years)
         yearsJson[yr] = count;
-
-    auto fileBytes = [](const fs::path& p) -> std::uint64_t {
-        std::error_code ec;
-        const auto st = fs::symlink_status(p, ec);
-        if (ec || !fs::is_regular_file(st))
-            return 0;
-        const auto sz = fs::file_size(p, ec);
-        return ec ? 0 : sz;
-    };
-    auto dirBytes = [](const fs::path& dir) -> std::uint64_t {
-        std::error_code ec;
-        if (!fs::is_directory(fs::symlink_status(dir, ec)) || ec)
-            return 0;
-        std::uint64_t total = 0;
-        fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
-        for (const auto end = fs::recursive_directory_iterator{}; !ec && it != end;
-             it.increment(ec)) {
-            std::error_code stEc;
-            const auto st = it->symlink_status(stEc);
-            if (!stEc && fs::is_regular_file(st)) {
-                const auto sz = it->file_size(stEc);
-                if (!stEc)
-                    total += sz;
-            }
-        }
-        return total;
-    };
 
     const auto corpusBytes = fileBytes(root / "corpus.json");
     const auto ftsBytes = fileBytes(root / "paperbridge-fts.sqlite3");
-    const auto filesBytes = dirBytes(root / "files");
-    const auto textBytes = dirBytes(root / "text");
 
     Json out = {
-        {"papers", papers.size()},
-        {"with_pdf", withPdf},
-        {"with_full_text", withFullText},
-        {"with_yams", withYams},
-        {"with_doi", withDoi},
-        {"with_arxiv", withArxiv},
-        {"with_authors", withAuthors},
-        {"with_venue", withVenue},
-        {"with_year", withYear},
-        {"incomplete_metadata", incompleteMetadata},
+        {"papers", stats.papers},
+        {"with_pdf", stats.withPdf},
+        {"with_full_text", stats.withFullText},
+        {"with_yams", stats.withYams},
+        {"with_doi", stats.withDoi},
+        {"with_arxiv", stats.withArxiv},
+        {"with_authors", stats.withAuthors},
+        {"with_venue", stats.withVenue},
+        {"with_year", stats.withYear},
+        {"incomplete_metadata", stats.incompleteMetadata},
         {"years", std::move(yearsJson)},
         {"top_venues", std::move(topVenues)},
         {"storage_bytes",
@@ -1245,8 +1323,8 @@ Outcome<Json> corpusStats(const fs::path& root) try {
           {"text", textBytes},
           {"total", corpusBytes + ftsBytes + filesBytes + textBytes}}},
     };
-    if (damaged > 0)
-        out["damaged_records"] = damaged;
+    if (stats.damaged > 0)
+        out["damaged_records"] = stats.damaged;
     return out;
 } catch (const Json::exception&) {
     return std::unexpected(kInvalidCorpus);
