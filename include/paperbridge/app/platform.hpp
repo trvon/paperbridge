@@ -32,6 +32,10 @@ void prepareStreams();
 
 // A name that leads to another place. Windows has more kinds of these than links.
 [[nodiscard]] bool isLink(const std::filesystem::path& path);
+// True if any existing ancestor component of path is a link or cannot be inspected.
+[[nodiscard]] bool hasSymlinkAncestor(const std::filesystem::path& path);
+// Appends data to a private (owner-only on POSIX) regular file without following links.
+[[nodiscard]] bool appendPrivateFile(const std::filesystem::path& path, std::string_view data);
 
 // Tells whether a file is still the one that was read. Every writer renames a new file into place
 // or changes the times.

@@ -99,6 +99,9 @@ test('open contract', open_tests)
 platform_tests = executable('platform-tests', 'tests/cpp/platform.cpp', platform, windows_res, include_directories: headers,
   dependencies: [platform_libraries, dependency('threads'), dependency('catch2', version: '>=3', include_type: 'system')])
 test('platform', platform_tests)
+yams_tests = executable('yams-tests', 'tests/cpp/yams.cpp', 'src/app/yams.cpp',
+  dependencies: [storage_dep, dependency('catch2-with-main', version: '>=3', include_type: 'system')])
+test('yams hardening', yams_tests)
 if get_option('hardened')
   test('hardened', python, args: ['-B', files('tests/cpp/hardened.py'), candidate])
 endif

@@ -1524,6 +1524,159 @@ class OfflineResilience(unittest.TestCase):
         self.assertEqual(meta_hit["hits"][0]["hit_id"], "paperseed:fedcba987654")
         self.assertNotIn("snippet", meta_hit["hits"][0])
 
+    def test_security_audit_export_and_yams_hardening(self):
+        key, paper = self.add_pdf(
+            "sec.pdf",
+            ["Security hardening regression test content."],
+            {"title": "Security Hardening Paper", "authors": ["Ada Lo"], "year": 2025},
+        )
+        if os.name == "nt":
+            return
+
+        # 1. appendAudit creates private 0600 .jsonl and rejects symlink leaf & ancestor
+        audit_ok = self.home / "audit.jsonl"
+        self.call(
+            "papers",
+            "search",
+            "hardening",
+            "--cache",
+            "only",
+            "--audit-jsonl",
+            str(audit_ok),
+        )
+        self.assertTrue(audit_ok.is_file())
+        self.assertEqual(audit_ok.stat().st_mode & 0o777, 0o600)
+
+        victim = self.home / "victim.jsonl"
+        victim.write_text("KEEP\n")
+        sym_leaf = self.home / "sym-leaf.jsonl"
+        sym_leaf.symlink_to(victim)
+        leaf_err = self.call(
+            "papers",
+            "search",
+            "hardening",
+            "--cache",
+            "only",
+            "--audit-jsonl",
+            str(sym_leaf),
+            code=1,
+        )
+        self.assertEqual(leaf_err["error"], "audit_failed")
+        self.assertEqual(victim.read_text(), "KEEP\n")
+
+        real_dir = self.home / "real-dir"
+        real_dir.mkdir()
+        sym_dir = self.home / "sym-dir"
+        sym_dir.symlink_to(real_dir)
+        anc_err = self.call(
+            "papers",
+            "search",
+            "hardening",
+            "--cache",
+            "only",
+            "--audit-jsonl",
+            str(sym_dir / "nested.jsonl"),
+            code=1,
+        )
+        self.assertEqual(anc_err["error"], "audit_failed")
+        self.assertFalse((real_dir / "nested.jsonl").exists())
+
+        # 2. exportGrimmoryTree rejects symlinked ancestor and leaves target untouched
+        export_target = self.home / "export-target"
+        export_target.mkdir()
+        export_sym = self.home / "export-sym"
+        export_sym.symlink_to(export_target)
+        exp_err = self.call(
+            "papers",
+            "export",
+            "--format",
+            "grimmory",
+            "--out",
+            str(export_sym / "sub"),
+            code=1,
+        )
+        self.assertEqual(exp_err["error"], "export_failed")
+        self.assertEqual(list(export_target.iterdir()), [])
+
+        # 3. copyToYams sanitizes control chars in --name= and refuses symlinked files
+        fake_bin = self.home / "fake-bin"
+        fake_bin.mkdir()
+        yams_log = self.home / "yams-argv.json"
+        fake_yams = fake_bin / "yams"
+        fake_yams.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            f"open({str(yams_log)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+            'print(json.dumps({"hash": "a" * 64}))\n'
+        )
+        os.chmod(fake_yams, 0o700)
+
+        self.call("config", "set", "paperseed_yams_enabled", "true")
+        ctrl_pdf = self.home / "ctrl.pdf"
+        ctrl_pdf.write_bytes(pdf(["Control char title test."]))
+        ctrl_meta = self.home / "ctrl.meta.json"
+        ctrl_meta.write_text(
+            json.dumps(
+                {"title": "Clean\x01\x07\x1bTitle\x7fHere", "authors": ["Ada Lo"]}
+            )
+        )
+        added = self.call(
+            "papers",
+            "add",
+            str(ctrl_pdf),
+            "--metadata",
+            str(ctrl_meta),
+            PATH=f"{fake_bin}:/usr/bin:/bin",
+        )
+        self.assertTrue(added.get("yams_indexed"))
+        argv = json.loads(yams_log.read_text())
+        self.assertIn("--name=CleanTitleHere", argv)
+
+        # Title containing only control characters omits --name= entirely
+        yams_log.unlink()
+        empty_title_pdf = self.home / "empty_title.pdf"
+        empty_title_pdf.write_bytes(pdf(["Only control chars title test."]))
+        empty_title_meta = self.home / "empty_title.meta.json"
+        empty_title_meta.write_text(
+            json.dumps({"title": "\x01\x07\x1b\x7f", "authors": ["Ada Lo"]})
+        )
+        added_empty = self.call(
+            "papers",
+            "add",
+            str(empty_title_pdf),
+            "--metadata",
+            str(empty_title_meta),
+            PATH=f"{fake_bin}:/usr/bin:/bin",
+        )
+        self.assertTrue(added_empty.get("yams_indexed"))
+        argv_empty = json.loads(yams_log.read_text())
+        self.assertFalse(
+            any(arg.startswith("--name=") for arg in argv_empty), argv_empty
+        )
+
+        # Corpus under a symlinked ancestor reaches copyToYams() directly (papers add succeeds
+        # with code=0), and copyToYams() refuses to invoke yams (yams_indexed=False).
+        yams_log.unlink()
+        sym_corpus_real = self.home / "sym-corpus-real"
+        sym_corpus_real.mkdir()
+        sym_corpus_link = self.home / "sym-corpus-link"
+        sym_corpus_link.symlink_to(sym_corpus_real)
+        sym_corpus = sym_corpus_link / "corpus"
+        sym_added = self.call(
+            "papers",
+            "add",
+            str(ctrl_pdf),
+            "--metadata",
+            str(ctrl_meta),
+            "--corpus",
+            str(sym_corpus),
+            PATH=f"{fake_bin}:/usr/bin:/bin",
+        )
+        self.assertFalse(sym_added.get("yams_indexed"))
+        self.assertFalse(yams_log.exists())
+        self.assertTrue(key)
+        self.assertTrue(paper)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2 if os.environ.get("VERBOSE") else 1)

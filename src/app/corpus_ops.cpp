@@ -568,12 +568,12 @@ Outcome<Json> exportGrimmoryTree(const fs::path& root, const fs::path& outDir, b
         rows = **catalog;
     }
 
-    if (platform::isLink(outDir))
+    if (platform::hasSymlinkAncestor(outDir) || platform::isLink(outDir))
         return std::unexpected(
             Failure{"export_failed", "Export output directory must not be a symbolic link."});
     std::error_code mkEc;
     fs::create_directories(outDir, mkEc);
-    if (mkEc || platform::isLink(outDir))
+    if (mkEc || platform::hasSymlinkAncestor(outDir) || platform::isLink(outDir))
         return std::unexpected(
             Failure{"export_failed", "Could not create export output directory."});
     const auto filesRoot = root / "files";
@@ -654,16 +654,20 @@ Outcome<Json> exportGrimmoryTree(const fs::path& root, const fs::path& outDir, b
             title = "Untitled";
 
         const auto shardDir = outDir / authorShard(author);
-        if (platform::isLink(shardDir))
+        if (platform::hasSymlinkAncestor(shardDir) || platform::isLink(shardDir))
             return std::unexpected(
                 Failure{"export_failed", "Shard directory must not be a symbolic link."});
         std::error_code shardEc;
         fs::create_directories(shardDir, shardEc);
-        if (shardEc || platform::isLink(shardDir))
+        if (shardEc || platform::hasSymlinkAncestor(shardDir) || platform::isLink(shardDir))
             return std::unexpected(
                 Failure{"export_failed", "Could not create shard directory for export."});
 
         const auto dest = shardDir / (author + " - " + title + " [" + id + "].pdf");
+        if (platform::hasSymlinkAncestor(dest) || platform::isLink(dest))
+            return std::unexpected(
+                Failure{"export_failed",
+                        "Export destination must not traverse or target a symbolic link."});
         std::error_code destEc;
         if (fs::exists(fs::symlink_status(dest, destEc)) && !destEc) {
             ++skippedCount;

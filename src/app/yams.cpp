@@ -12,12 +12,44 @@ namespace {
 using Json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 
-// yams splits metadata at commas.
+// yams splits metadata at commas and rejects control characters / key-value '=' ambiguity.
 std::string plain(std::string value) {
-    for (char& c : value)
-        if (c == ',' || static_cast<unsigned char>(c) < ' ')
+    for (char& c : value) {
+        const auto uc = static_cast<unsigned char>(c);
+        if (c == ',' || c == '=' || uc < ' ' || uc == 0x7f)
             c = ' ';
+    }
     return value;
+}
+
+bool isValidHash(std::string_view hash) {
+    return hash.size() == 64 && hash.find_first_not_of("0123456789abcdef") == hash.npos;
+}
+
+bool isSafeExtension(std::string_view ext) {
+    if (ext.empty())
+        return true;
+    if (ext == "." || ext.contains("..") || ext.contains('/') || ext.contains('\\'))
+        return false;
+    for (const char c : ext) {
+        const auto uc = static_cast<unsigned char>(c);
+        const bool ok = (uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') ||
+                        (uc >= '0' && uc <= '9') || uc == '.';
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
+std::string sanitizeTitle(std::string_view value) {
+    std::string out;
+    out.reserve(value.size());
+    for (const char c : value) {
+        const auto uc = static_cast<unsigned char>(c);
+        if (uc >= 0x20 && uc != 0x7f)
+            out.push_back(c);
+    }
+    return out;
 }
 
 std::string hashIn(const std::string& output) {
@@ -26,9 +58,7 @@ std::string hashIn(const std::string& output) {
     if (!row->is_object() || !row->contains("hash") || !row->at("hash").is_string())
         return {};
     auto hash = row->at("hash").get<std::string>();
-    return hash.size() == 64 && hash.find_first_not_of("0123456789abcdef") == hash.npos
-               ? hash
-               : std::string{};
+    return isValidHash(hash) ? hash : std::string{};
 }
 } // namespace
 
@@ -80,19 +110,29 @@ void copyToYams(const std::filesystem::path& root, const std::string& id, std::s
     const auto& metadata = row->at("paper").at("metadata");
     const auto& file = row->at("paper").at("file");
     const auto hash = file.at("hash").get<std::string>();
-    const auto name = hash + std::filesystem::path(file.value("path", "")).extension().string();
-    std::vector<std::string> words{
-        "--json",
-        "add",
-        (std::filesystem::absolute(root) / "files" / hash.substr(0, 2) / name).string(),
-        "--name=" + metadata.at("title").get<std::string>(),
-        "--tags=paperseed,paperbridge,paper",
-        "--collection=paperbridge",
-        "--no-session",
-        "--sync",
-        "--sync-timeout=30",
-        "--verify",
-        "--metadata=paperseed_id=" + metadata.at("id").get<std::string>()};
+    if (!isValidHash(hash))
+        return;
+    const auto ext = std::filesystem::path(file.value("path", "")).extension().string();
+    if (!isSafeExtension(ext))
+        return;
+    std::error_code absEc;
+    const auto absRoot = std::filesystem::absolute(root, absEc);
+    if (absEc || absRoot.empty())
+        return;
+    const auto filePath = absRoot / "files" / hash.substr(0, 2) / (hash + ext);
+    std::error_code stEc;
+    const auto st = std::filesystem::symlink_status(filePath, stEc);
+    if (platform::hasSymlinkAncestor(filePath) || platform::isLink(filePath) || stEc ||
+        !std::filesystem::is_regular_file(st))
+        return;
+    const auto title = sanitizeTitle(metadata.at("title").get<std::string>());
+    std::vector<std::string> words{"--json", "add", filePath.string()};
+    if (!title.empty())
+        words.push_back("--name=" + title);
+    words.insert(words.end(),
+                 {"--tags=paperseed,paperbridge,paper", "--collection=paperbridge", "--no-session",
+                  "--sync", "--sync-timeout=30", "--verify",
+                  "--metadata=paperseed_id=" + plain(metadata.at("id").get<std::string>())});
     for (const auto* field : {"doi", "arxiv_id", "venue", "source_url", "year"})
         if (metadata.contains(field) && !metadata.at(field).is_null()) {
             const auto& value = metadata.at(field);

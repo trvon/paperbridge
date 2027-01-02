@@ -18,6 +18,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <sys/wait.h>
 #endif
@@ -359,6 +360,76 @@ TEST_CASE("a socket reports a refused connection") {
             [&] { return (state = socket.wait(platform::Socket::Event::Write, 40ms)) != Quiet; }));
         CHECK_FALSE((state == Ready && socket.connected()));
     }
+}
+
+TEST_CASE("link checks fail closed and private append rejects symlinks") {
+    const Folder folder;
+    const auto base = fs::canonical(folder.path);
+    const auto regular = base / "regular.txt";
+    write(regular, "hello");
+
+    CHECK_FALSE(platform::isLink(regular));
+    CHECK_FALSE(platform::isLink(base / "missing.txt"));
+    CHECK_FALSE(platform::hasSymlinkAncestor(base / "plain.jsonl"));
+    CHECK(platform::hasSymlinkAncestor(base / "missing" / ".." / "plain.jsonl"));
+
+    const auto priv = base / "private.jsonl";
+    CHECK(platform::appendPrivateFile(priv, "{\"a\":1}\n"));
+    CHECK(platform::appendPrivateFile(priv, "{\"b\":2}\n"));
+    CHECK(read(priv) == "{\"a\":1}\n{\"b\":2}\n");
+
+    const auto targetDir = base / "target-dir";
+    fs::create_directory(targetDir);
+    CHECK_FALSE(platform::appendPrivateFile(targetDir, "bad\n"));
+    CHECK_FALSE(platform::appendPrivateFile(fs::path(priv.string() + "/"), "bad\n"));
+
+#ifndef _WIN32
+    // Mode of newly created private file must be 0600.
+    struct stat st{};
+    REQUIRE(stat(priv.c_str(), &st) == 0);
+    CHECK((st.st_mode & 0777) == 0600);
+
+    // ENOTDIR path (regular_file/child) must fail closed without throwing.
+    CHECK(platform::isLink(regular / "child"));
+    CHECK(platform::hasSymlinkAncestor(regular / "child" / "leaf.jsonl"));
+
+    const auto symDir = base / "sym-dir";
+    fs::create_directory_symlink(targetDir, symDir);
+
+    CHECK(platform::isLink(symDir));
+    CHECK(platform::isLink(fs::path(symDir.string() + "/")));
+    CHECK(platform::hasSymlinkAncestor(symDir / "nested.jsonl"));
+    CHECK(platform::hasSymlinkAncestor(symDir / "sub" / "nested.jsonl"));
+    CHECK(platform::hasSymlinkAncestor(base / "missing" / ".." / "sym-dir" / "nested.jsonl"));
+
+    const auto symLeaf = base / "sym-leaf.jsonl";
+    fs::create_symlink(regular, symLeaf);
+    CHECK(platform::isLink(symLeaf));
+    CHECK_FALSE(platform::hasSymlinkAncestor(symLeaf));
+
+    CHECK_FALSE(platform::appendPrivateFile(symLeaf, "bad\n"));
+    CHECK(read(regular) == "hello");
+    CHECK_FALSE(platform::appendPrivateFile(symDir / "blocked.jsonl", "bad\n"));
+    CHECK_FALSE(fs::exists(targetDir / "blocked.jsonl"));
+
+    // Existing group/world-readable file (0644) must be rejected.
+    const auto permissive = base / "permissive.jsonl";
+    write(permissive, "orig\n");
+    REQUIRE(chmod(permissive.c_str(), 0644) == 0);
+    CHECK_FALSE(platform::appendPrivateFile(permissive, "bad\n"));
+    CHECK(read(permissive) == "orig\n");
+
+    // Hardlink (st_nlink > 1) must be rejected.
+    const auto linked = base / "priv-hardlink.jsonl";
+    fs::create_hard_link(priv, linked);
+    CHECK_FALSE(platform::appendPrivateFile(priv, "bad\n"));
+    CHECK(read(priv) == "{\"a\":1}\n{\"b\":2}\n");
+
+    // FIFO must be rejected without blocking.
+    const auto fifo = base / "audit.fifo";
+    REQUIRE(mkfifo(fifo.c_str(), 0600) == 0);
+    CHECK_FALSE(platform::appendPrivateFile(fifo, "bad\n"));
+#endif
 }
 
 int main(int argc, char** argv) {

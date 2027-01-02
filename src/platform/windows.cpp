@@ -271,13 +271,84 @@ bool runnable(const fs::path& program) {
 
 // Anyone can make a junction, which std::filesystem does not count as a link.
 bool isLink(const fs::path& path) {
-    WIN32_FIND_DATAW found{};
-    const auto search = FindFirstFileW(path.c_str(), &found);
-    if (search == INVALID_HANDLE_VALUE)
+    auto native = path.native();
+    const auto rootLen = path.root_path().native().size();
+    while (native.size() > rootLen && (native.back() == L'/' || native.back() == L'\\'))
+        native.pop_back();
+    if (native.empty())
         return false;
-    FindClose(search);
-    return (found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
-           IsReparseTagNameSurrogate(found.dwReserved0);
+    const fs::path clean(native);
+    std::error_code ec;
+    const auto st = fs::symlink_status(clean, ec);
+    if (ec)
+        return ec != std::errc::no_such_file_or_directory;
+    if (fs::is_symlink(st))
+        return true;
+    const DWORD attrs = GetFileAttributesW(clean.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        const DWORD err = GetLastError();
+        return err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND;
+    }
+    return (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
+bool hasSymlinkAncestor(const fs::path& path) {
+    fs::path cur;
+    for (const auto& part : path.parent_path()) {
+        if (part == L"..")
+            return true;
+        cur /= part;
+        if (cur.empty() || cur == cur.root_name() || cur == cur.root_path())
+            continue;
+        std::error_code ec;
+        const auto st = fs::symlink_status(cur, ec);
+        if (ec) {
+            if (ec == std::errc::no_such_file_or_directory)
+                continue;
+            return true;
+        }
+        if (fs::is_symlink(st) || isLink(cur))
+            return true;
+    }
+    return false;
+}
+
+bool appendPrivateFile(const fs::path& path, std::string_view data) {
+    const auto& native = path.native();
+    if (native.empty() || native.back() == L'/' || native.back() == L'\\')
+        return false;
+    if (hasSymlinkAncestor(path) || isLink(path))
+        return false;
+    std::error_code ec;
+    const auto stBefore = fs::symlink_status(path, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory)
+        return false;
+    if (!ec && !fs::is_regular_file(stBefore))
+        return false;
+    const auto standard = privateAccess();
+    SECURITY_ATTRIBUTES access{sizeof(SECURITY_ATTRIBUTES), standard.get(), FALSE};
+    if (!access.lpSecurityDescriptor)
+        return false;
+    const auto file = owned(CreateFileW(
+        path.c_str(), FILE_APPEND_DATA | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, &access,
+        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!file || GetFileType(file.get()) != FILE_TYPE_DISK)
+        return false;
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(file.get(), &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 ||
+        info.nNumberOfLinks != 1)
+        return false;
+    while (!data.empty()) {
+        DWORD count = 0;
+        if (!WriteFile(file.get(), data.data(),
+                       static_cast<DWORD>(std::min<std::size_t>(data.size(), 1 << 20)), &count,
+                       nullptr) ||
+            count == 0)
+            return false;
+        data.remove_prefix(count);
+    }
+    return true;
 }
 
 std::optional<FileStamp> fileStamp(const fs::path& file) {
