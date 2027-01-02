@@ -1677,6 +1677,176 @@ class OfflineResilience(unittest.TestCase):
         self.assertTrue(key)
         self.assertTrue(paper)
 
+    def test_corpus_stats_sqlite_parity_edge_cases(self):
+        # Add 8 distinct PDFs covering all stats edge cases, then patch corpus.json
+        # directly to exercise raw string years ("2024-05", "0999", "3000", "202a")
+        # and damaged records.
+        specs = [
+            (
+                "p1.pdf",
+                "Valid paper body one.",
+                {
+                    "title": "Valid Complete Paper",
+                    "authors": ["Ada Lo"],
+                    "year": 2024,
+                    "venue": "VenueB",
+                    "doi": "10.1234/valid-1",
+                    "arxiv_id": "2401.00001",
+                },
+            ),
+            (
+                "p2.pdf",
+                "Recovered uppercase title body.",
+                {
+                    "title": "Recovered paper 1234567890ab",
+                    "authors": ["Bob Li"],
+                    "year": 2023,
+                    "venue": "VenueB",
+                },
+            ),
+            (
+                "p3.pdf",
+                "Recovered lowercase title body.",
+                {
+                    "title": "recovered paper lowercase",
+                    "authors": ["Cy Wu"],
+                    "year": 2024,
+                    "venue": "VenueA",
+                },
+            ),
+            (
+                "p4.pdf",
+                "Bracket anonymous author body.",
+                {
+                    "title": "Anonymous Author Study",
+                    "authors": ["[Anonymous]"],
+                    "year": 2022,
+                    "venue": "VenueA",
+                },
+            ),
+            (
+                "p5.pdf",
+                "Invalid year 0999 body.",
+                {
+                    "title": "Year Too Small",
+                    "authors": ["Di Ru"],
+                    "year": 2021,
+                    "venue": "VenueC",
+                },
+            ),
+            (
+                "p6.pdf",
+                "Invalid year 3000 body.",
+                {
+                    "title": "Year Too Large",
+                    "authors": ["Ed Ko"],
+                    "year": 2021,
+                },
+            ),
+            (
+                "p7.pdf",
+                "Invalid year 202a body.",
+                {
+                    "title": "Year Non Digit",
+                    "authors": ["Fe Mi"],
+                    "year": 2021,
+                },
+            ),
+            (
+                "p8.pdf",
+                "No authors valid year body.",
+                {
+                    "title": "Missing Authors Paper",
+                    "year": 2020,
+                    "venue": "VenueD",
+                },
+            ),
+        ]
+        ids = {}
+        for fname, text, meta in specs:
+            pid, _ = self.add_pdf(fname, [text], meta)
+            ids[fname] = pid
+
+        corpus_path = self.root / "corpus.json"
+        doc = json.loads(corpus_path.read_text())
+        year_overrides = {
+            ids["p3.pdf"]: "2024-05",
+            ids["p5.pdf"]: "0999",
+            ids["p6.pdf"]: "3000",
+            ids["p7.pdf"]: "202a",
+        }
+        for row in doc["papers"]:
+            meta = row["paper"]["metadata"]
+            if meta["id"] in year_overrides:
+                meta["year"] = year_overrides[meta["id"]]
+        doc["papers"] = [3, {}, *doc["papers"]]
+        corpus_path.write_text(json.dumps(doc))
+
+        # Build FTS index, then wait for corpus.json FileStamp to settle (>2s) so
+        # cachedPapers() populates the v3 SQLite catalog_cache mirror.
+        self.call("papers", "reindex")
+        st_corpus = corpus_path.stat()
+        settle_until = max(st_corpus.st_mtime, st_corpus.st_ctime) + 2.15
+        while time.time() < settle_until:
+            time.sleep(0.05)
+        self.call("papers", "search", "body", "--cache", "only")
+        fts_path = self.root / "paperbridge-fts.sqlite3"
+        with contextlib.closing(sqlite3.connect(fts_path)) as conn:
+            ver = conn.execute("PRAGMA user_version").fetchone()[0]
+            rows = conn.execute("SELECT COUNT(*) FROM catalog_cache").fetchone()[0]
+        self.assertGreaterEqual(ver, 3)
+        self.assertEqual(rows, 8)
+
+        # Warm SQLite-aggregated path.
+        warm = self.call("papers", "stats")
+        self.assertEqual(warm["papers"], 8)
+        self.assertEqual(warm["with_pdf"], 8)
+        self.assertEqual(warm["with_full_text"], 8)
+        self.assertEqual(warm["with_doi"], 1)
+        self.assertEqual(warm["with_arxiv"], 1)
+        self.assertEqual(warm["with_authors"], 7)
+        self.assertEqual(warm["with_venue"], 6)
+        self.assertEqual(warm["with_year"], 5)
+        # Incomplete: p2 ("Recovered paper "), p5/p6/p7 (invalid years), p8 (no authors) => 5.
+        # Complete: p1, p3 ("recovered paper lowercase" + "2024-05"), p4 ("[Anonymous]") => 3.
+        self.assertEqual(warm["incomplete_metadata"], 5)
+        self.assertEqual(warm["damaged_records"], 2)
+        self.assertEqual(warm["years"], {"2020": 1, "2022": 1, "2023": 1, "2024": 2})
+        self.assertEqual(
+            warm["top_venues"],
+            [
+                {"venue": "VenueA", "count": 2},
+                {"venue": "VenueB", "count": 2},
+                {"venue": "VenueC", "count": 1},
+                {"venue": "VenueD", "count": 1},
+            ],
+        )
+        self.assertGreater(warm["storage_bytes"]["fts_index"], 0)
+
+        # Anti-false-green proof: mutate catalog_cache without touching corpus.json or
+        # catalog_meta so only the SQLite-aggregated path observes with_yams == 1.
+        with contextlib.closing(sqlite3.connect(fts_path)) as conn:
+            conn.execute("UPDATE catalog_cache SET yams = 1 WHERE seq = 0")
+            conn.commit()
+        self.assertEqual(self.call("papers", "stats")["with_yams"], 1)
+
+        # Delete FTS DB to force cachedPapers() fallback path, then assert exact parity.
+        fts_path.unlink()
+        fallback = self.call("papers", "stats")
+        self.assertEqual(fallback["with_yams"], 0)
+        self.assertEqual(fallback["storage_bytes"]["fts_index"], 0)
+        self.assertEqual(
+            warm["storage_bytes"]["total"] - warm["storage_bytes"]["fts_index"],
+            fallback["storage_bytes"]["total"],
+        )
+        warm_normalized = json.loads(json.dumps(warm))
+        warm_normalized["storage_bytes"]["fts_index"] = 0
+        warm_normalized["storage_bytes"]["total"] = fallback["storage_bytes"]["total"]
+        self.assertEqual(
+            json.dumps(warm_normalized),
+            json.dumps(fallback),
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2 if os.environ.get("VERBOSE") else 1)

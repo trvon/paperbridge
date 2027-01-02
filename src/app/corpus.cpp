@@ -616,6 +616,112 @@ std::optional<CatalogStats> readCachedCatalogStats(const fs::path& root) {
     return CatalogStats{.count = static_cast<std::size_t>(count), .damaged = damaged};
 }
 
+std::optional<CachedCorpusStats> readCachedCatalogCorpusStats(const fs::path& root) {
+    const auto manifest = root / "corpus.json";
+    const auto stamp = platform::fileStamp(manifest);
+    if (!stamp)
+        return std::nullopt;
+    const auto indexPath = root / kIndexName;
+    std::error_code ec;
+    if (!fs::exists(indexPath, ec) || ec)
+        return std::nullopt;
+    auto connection = openIndex(indexPath, SQLITE_OPEN_READONLY);
+    if (!connection)
+        return std::nullopt;
+    auto* db = connection->get();
+    ReadTx tx(db);
+    if (!tx.active)
+        return std::nullopt;
+    CachedCorpusStats stats{};
+    if (!catalogMetaMatches(db, *stamp, &stats.damaged))
+        return std::nullopt;
+    if (auto verStmt = prepare(db, "PRAGMA user_version");
+        !verStmt || sqlite3_step(verStmt.get()) != SQLITE_ROW ||
+        sqlite3_column_int64(verStmt.get(), 0) < 3)
+        return std::nullopt;
+
+    {
+        auto agg = prepare(
+            db,
+            "SELECT "
+            "COUNT(*), "
+            "COALESCE(SUM(CASE WHEN pdf != 0 THEN 1 ELSE 0 END), 0), "
+            "COALESCE(SUM(CASE WHEN full_text != 0 THEN 1 ELSE 0 END), 0), "
+            "COALESCE(SUM(CASE WHEN yams != 0 THEN 1 ELSE 0 END), 0), "
+            "COALESCE(SUM(CASE WHEN doi != '' THEN 1 ELSE 0 END), 0), "
+            "COALESCE(SUM(CASE WHEN arxiv_id != '' THEN 1 ELSE 0 END), 0), "
+            "COALESCE(SUM(CASE WHEN authors_json != '' AND authors_json != '[]' THEN 1 ELSE 0 "
+            "END), 0), "
+            "COALESCE(SUM(CASE WHEN venue != '' THEN 1 ELSE 0 END), 0), "
+            "COALESCE(SUM(CASE WHEN length(year) >= 4 AND substr(year, 1, 4) GLOB "
+            "'[12][0-9][0-9][0-9]' THEN 1 ELSE 0 END), 0), "
+            "COALESCE(SUM(CASE WHEN authors_json = '' OR authors_json = '[]' "
+            "OR NOT (length(year) >= 4 AND substr(year, 1, 4) GLOB '[12][0-9][0-9][0-9]') "
+            "OR venue = '' "
+            "OR substr(title, 1, 16) = 'Recovered paper ' "
+            "THEN 1 ELSE 0 END), 0) "
+            "FROM catalog_cache");
+        if (!agg || sqlite3_step(agg.get()) != SQLITE_ROW)
+            return std::nullopt;
+        auto readCount = [&](int col, std::size_t& dst) -> bool {
+            const auto v = sqlite3_column_int64(agg.get(), col);
+            if (v < 0)
+                return false;
+            dst = static_cast<std::size_t>(v);
+            return true;
+        };
+        if (!readCount(0, stats.papers) || !readCount(1, stats.withPdf) ||
+            !readCount(2, stats.withFullText) || !readCount(3, stats.withYams) ||
+            !readCount(4, stats.withDoi) || !readCount(5, stats.withArxiv) ||
+            !readCount(6, stats.withAuthors) || !readCount(7, stats.withVenue) ||
+            !readCount(8, stats.withYear) || !readCount(9, stats.incompleteMetadata))
+            return std::nullopt;
+    }
+
+    {
+        auto yrs = prepare(
+            db,
+            "SELECT substr(year, 1, 4) AS y, COUNT(*) "
+            "FROM catalog_cache "
+            "WHERE length(year) >= 4 AND substr(year, 1, 4) GLOB '[12][0-9][0-9][0-9]' "
+            "GROUP BY y ORDER BY y ASC");
+        if (!yrs)
+            return std::nullopt;
+        int rc = SQLITE_OK;
+        while ((rc = sqlite3_step(yrs.get())) == SQLITE_ROW) {
+            const auto cnt = sqlite3_column_int64(yrs.get(), 1);
+            if (cnt < 0)
+                return std::nullopt;
+            stats.years.emplace(colString(yrs.get(), 0), static_cast<std::size_t>(cnt));
+        }
+        if (rc != SQLITE_DONE)
+            return std::nullopt;
+    }
+
+    {
+        auto venues = prepare(
+            db,
+            "SELECT venue, COUNT(*) AS c "
+            "FROM catalog_cache "
+            "WHERE venue != '' "
+            "GROUP BY venue ORDER BY c DESC, venue ASC LIMIT 10");
+        if (!venues)
+            return std::nullopt;
+        stats.topVenues.reserve(10);
+        int rc = SQLITE_OK;
+        while ((rc = sqlite3_step(venues.get())) == SQLITE_ROW) {
+            const auto cnt = sqlite3_column_int64(venues.get(), 1);
+            if (cnt < 0)
+                return std::nullopt;
+            stats.topVenues.emplace_back(colString(venues.get(), 0), static_cast<std::size_t>(cnt));
+        }
+        if (rc != SQLITE_DONE)
+            return std::nullopt;
+    }
+
+    return stats;
+}
+
 std::optional<std::vector<std::string>>
 readCachedCatalogSummaries(const fs::path& root, std::size_t offset, std::size_t limit,
                            std::size_t* totalOut, std::size_t* damagedOut) {
