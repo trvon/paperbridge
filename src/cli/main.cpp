@@ -196,19 +196,9 @@ int showStatus(const LocalPolicy& policy, bool corpusOnly, bool online, bool jso
 }
 
 bool appendAudit(const fs::path& path, const Json& record) {
-    if (path.extension() != ".jsonl") {
+    if (path.extension() != ".jsonl")
         return false;
-    }
-    std::error_code error;
-    const auto type = fs::symlink_status(path, error).type();
-    if (type != fs::file_type::not_found &&
-        (type != fs::file_type::regular || fs::hard_link_count(path, error) != 1)) {
-        return false;
-    }
-    std::ofstream stream(path, std::ios::app);
-    stream << record << '\n';
-    stream.close();
-    return stream.good();
+    return platform::appendPrivateFile(path, record.dump() + '\n');
 }
 constexpr Failure auditFailed{"audit_failed",
                               "Use --audit-jsonl with a dedicated writable .jsonl file."};

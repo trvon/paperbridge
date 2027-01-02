@@ -295,7 +295,75 @@ bool runnable(const fs::path& program) {
 }
 
 bool isLink(const fs::path& path) {
-    return fs::is_symlink(path);
+    auto native = path.native();
+    while (native.size() > 1 && native.back() == '/')
+        native.pop_back();
+    if (native.empty())
+        return false;
+    std::error_code ec;
+    const auto st = fs::symlink_status(fs::path(native), ec);
+    return ec ? (ec != std::errc::no_such_file_or_directory) : fs::is_symlink(st);
+}
+
+bool hasSymlinkAncestor(const fs::path& path) {
+    fs::path cur;
+    for (const auto& part : path.parent_path()) {
+        if (part == "..")
+            return true;
+        cur /= part;
+        if (cur.empty())
+            continue;
+        std::error_code ec;
+        const auto st = fs::symlink_status(cur, ec);
+        if (ec) {
+            if (ec == std::errc::no_such_file_or_directory)
+                continue;
+            return true;
+        }
+        if (fs::is_symlink(st)) {
+#ifdef __APPLE__
+            if (cur == "/tmp" || cur == "/var" || cur == "/etc") {
+                struct stat info{};
+                if (lstat(cur.c_str(), &info) == 0 && S_ISLNK(info.st_mode) && info.st_uid == 0)
+                    continue;
+            }
+#endif
+            return true;
+        }
+    }
+    return false;
+}
+
+bool appendPrivateFile(const fs::path& path, std::string_view data) {
+    const auto& raw = path.native();
+    if (raw.empty() || raw.back() == '/')
+        return false;
+    if (hasSymlinkAncestor(path) || isLink(path))
+        return false;
+    std::error_code ec;
+    const auto stBefore = fs::symlink_status(path, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory)
+        return false;
+    if (!ec && !fs::is_regular_file(stBefore))
+        return false;
+    const Descriptor file(::open(
+        path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600));
+    if (file.fd < 0)
+        return false;
+    struct stat info{};
+    if (fstat(file.fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_nlink != 1 ||
+        info.st_uid != geteuid() || (info.st_mode & 0077) != 0)
+        return false;
+    while (!data.empty()) {
+        const auto count =
+            ::write(file.fd, data.data(), std::min<std::size_t>(data.size(), 1 << 20));
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count <= 0)
+            return false;
+        data.remove_prefix(static_cast<std::size_t>(count));
+    }
+    return true;
 }
 
 std::optional<FileStamp> fileStamp(const fs::path& file) {
