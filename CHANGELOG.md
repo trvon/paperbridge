@@ -47,6 +47,18 @@
 
 * Bump `quick-xml` to 0.41 (RUSTSEC-2026-0194 / 0195)
 
+## [3.1.1](https://github.com/trvon/paperbridge/compare/v3.1.0...v3.1.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* **security:** harden audit/export/yams paths, fail-closed isLink, and add parser fuzzer ([#93](https://github.com/trvon/paperbridge/issues/93)) ([13aa5ee](https://github.com/trvon/paperbridge/commit/13aa5ee14001fc25399e705e24c6ecae72f44020))
+
+
+### Performance Improvements
+
+* **stats:** aggregate corpus stats in SQLite and parallelize single-lstat dir sizing ([#94](https://github.com/trvon/paperbridge/issues/94)) ([d3fd8a6](https://github.com/trvon/paperbridge/commit/d3fd8a6ee175db4c18773ed8f3e04efe30f12453))
+
 ## [3.1.0](https://github.com/trvon/paperbridge/compare/v3.0.0...v3.1.0) (2026-12-31)
 
 
