@@ -1,11 +1,14 @@
 """End-to-end tests for Wave 1-3 offline-first resilience features."""
 
+import contextlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -804,6 +807,722 @@ class OfflineResilience(unittest.TestCase):
         self.assertEqual(st["years"], {"2018": 1, "2025": 1})
         self.assertEqual(st["top_venues"], [{"venue": "CryptoConf", "count": 2}])
         self.assertGreater(st["storage_bytes"]["total"], 0)
+
+    def test_stats_empty_nonexistent_and_damaged_records(self):
+        # 1. Empty / non-existent --corpus reports zeros and does NOT create the directory
+        missing_corpus = self.home / "does-not-exist-corpus"
+        empty_json = self.call("papers", "stats", "--corpus", str(missing_corpus))
+        self.assertEqual(empty_json["papers"], 0)
+        self.assertEqual(empty_json["years"], {})
+        self.assertEqual(empty_json["top_venues"], [])
+        self.assertEqual(empty_json["storage_bytes"]["total"], 0)
+        self.assertNotIn("damaged_records", empty_json)
+        self.assertFalse(missing_corpus.exists())
+
+        empty_txt = self.run_cli("papers", "stats", "--corpus", str(missing_corpus))
+        self.assertIn("Papers: 0", empty_txt.stdout)
+        self.assertIn("Storage: 0.0 MiB", empty_txt.stdout)
+        self.assertFalse(missing_corpus.exists())
+
+        # 2. Corpus with 1 complete paper, 1 incomplete paper, and 2 damaged records
+        self.add_pdf(
+            "complete.pdf",
+            ["Complete paper text."],
+            {
+                "title": "Complete Study",
+                "authors": ["Ada Lo"],
+                "year": 2024,
+                "venue": "ArchiveConf",
+                "doi": "10.1234/complete",
+            },
+        )
+        self.add_pdf(
+            "incomplete.pdf",
+            ["Incomplete metadata paper text."],
+            {"title": "Incomplete Study"},
+        )
+        manifest = self.root / "corpus.json"
+        data = json.loads(manifest.read_text())
+        data["papers"].append({"broken": True})
+        data["papers"].append("not-an-object")
+        manifest.write_text(json.dumps(data))
+
+        st = self.call("papers", "stats")
+        self.assertEqual(st["papers"], 2)
+        self.assertEqual(st["damaged_records"], 2)
+        self.assertEqual(st["incomplete_metadata"], 1)
+        self.assertEqual(st["with_pdf"], 2)
+
+    def test_search_filters_sort_diacritics_and_validation(self):
+        id_2022, _ = self.add_pdf(
+            "elodie.pdf",
+            ["Hermetic filter corpus alpha benchmark."],
+            {
+                "title": "Hermetic Alpha",
+                "authors": ["Élodie Marceau", "Ada Lovelace"],
+                "year": 2022,
+            },
+        )
+        id_2019, _ = self.add_pdf(
+            "ada_old.pdf",
+            ["Hermetic filter corpus beta benchmark."],
+            {
+                "title": "Hermetic Beta",
+                "authors": ["Ada Lovelace"],
+                "year": 2019,
+            },
+        )
+        id_noyear, _ = self.add_pdf(
+            "ada_noyear.pdf",
+            ["Hermetic filter corpus gamma benchmark."],
+            {
+                "title": "Hermetic Gamma",
+                "authors": ["Ada Lovelace"],
+            },
+        )
+        self.call("papers", "reindex")
+
+        # Combined --cache only + --year range + --author
+        filtered = self.call(
+            "papers",
+            "search",
+            "hermetic filter",
+            "--cache",
+            "only",
+            "--year",
+            "2020-2025",
+            "--author",
+            "ada",
+        )
+        self.assertEqual(
+            [h["hit_id"] for h in filtered["hits"]], [f"paperseed:{id_2022}"]
+        )
+
+        # --sort year-asc places yearless papers last
+        asc = self.call(
+            "papers",
+            "search",
+            "hermetic filter",
+            "--cache",
+            "only",
+            "--sort",
+            "year-asc",
+        )
+        self.assertEqual(
+            [h["hit_id"] for h in asc["hits"]],
+            [f"paperseed:{id_2019}", f"paperseed:{id_2022}", f"paperseed:{id_noyear}"],
+        )
+
+        # Unicode case-insensitive & NFKC-normalized --author matching ("Élodie" <- "élodie" / NFD)
+        for query_author in ("élodie", "e\u0301lodie"):
+            diacritic = self.call(
+                "papers",
+                "search",
+                "hermetic filter",
+                "--cache",
+                "only",
+                "--author",
+                query_author,
+            )
+            self.assertEqual(
+                [h["hit_id"] for h in diacritic["hits"]],
+                [f"paperseed:{id_2022}"],
+                f"author={query_author!r}",
+            )
+
+        # Malformed --year values -> exit 2 usage
+        for bad_year in ("202", "abcd", "0999", "3000", "2020-", "-2020"):
+            err = self.call(
+                "papers",
+                "search",
+                "hermetic",
+                "--cache",
+                "only",
+                "--year",
+                bad_year,
+                code=2,
+            )
+            self.assertEqual(err["error"], "usage", f"year={bad_year}")
+
+        # Invalid --sort value -> exit 2 usage
+        bad_sort = self.call(
+            "papers",
+            "search",
+            "hermetic",
+            "--cache",
+            "only",
+            "--sort",
+            "title",
+            code=2,
+        )
+        self.assertEqual(bad_sort["error"], "usage")
+
+        # Whitespace-only --author -> 0 hits
+        blank_author = self.call(
+            "papers",
+            "search",
+            "hermetic filter",
+            "--cache",
+            "only",
+            "--author",
+            "   ",
+        )
+        self.assertEqual(blank_author["hits"], [])
+
+    def test_export_json_out_file_and_path_safety(self):
+        self.add_pdf(
+            "exp1.pdf",
+            ["Export JSON test paper one."],
+            {"title": "Export One", "authors": ["Ada Lo"], "year": 2023},
+        )
+        self.add_pdf(
+            "exp2.pdf",
+            ["Export JSON test paper two."],
+            {"title": "Export Two", "authors": ["Bo Li"], "year": 2024},
+        )
+
+        stdout_export = json.loads(
+            self.run_cli("papers", "export", "--format", "json").stdout
+        )
+
+        # --out creates parent dirs, matches stdout export, and returns JSON summary
+        out_file = self.home / "deep" / "nested" / "corpus-export.json"
+        summary = self.call(
+            "papers", "export", "--format", "json", "--out", str(out_file)
+        )
+        self.assertEqual(
+            summary,
+            {"exported": 2, "format": "json", "out": str(out_file)},
+        )
+        self.assertEqual(json.loads(out_file.read_text()), stdout_export)
+
+        # Human summary without --json
+        out_human = self.home / "deep2" / "human-export.json"
+        human = self.run_cli(
+            "papers", "export", "--format", "json", "--out", str(out_human)
+        )
+        self.assertIn(f"Exported 2 papers to {out_human}", human.stdout)
+        self.assertEqual(json.loads(out_human.read_text()), stdout_export)
+
+        # Reject trailing slash and existing directory
+        trailing_err = self.call(
+            "papers",
+            "export",
+            "--format",
+            "json",
+            "--out",
+            f"{self.home / 'dir_slash'}/",
+            code=1,
+        )
+        self.assertEqual(trailing_err["error"], "invalid_input")
+
+        existing_dir = self.home / "existing_export_dir"
+        existing_dir.mkdir()
+        dir_err = self.call(
+            "papers", "export", "--format", "json", "--out", str(existing_dir), code=1
+        )
+        self.assertEqual(dir_err["error"], "invalid_input")
+
+        # Reject symlink leaf target and symlinked ancestor directory without mutating target
+        if os.name != "nt":
+            victim = self.home / "victim-export.json"
+            victim.write_text("DO_NOT_OVERWRITE")
+            leaf_link = self.home / "leaf-link.json"
+            leaf_link.symlink_to(victim)
+            leaf_err = self.call(
+                "papers", "export", "--format", "json", "--out", str(leaf_link), code=1
+            )
+            self.assertEqual(leaf_err["error"], "invalid_input")
+            self.assertEqual(victim.read_text(), "DO_NOT_OVERWRITE")
+
+            real_dir = self.home / "real_export_dir"
+            real_dir.mkdir()
+            link_dir = self.home / "link_dir"
+            link_dir.symlink_to(real_dir)
+            anc_err = self.call(
+                "papers",
+                "export",
+                "--format",
+                "json",
+                "--out",
+                str(link_dir / "out.json"),
+                code=1,
+            )
+            self.assertEqual(anc_err["error"], "invalid_input")
+            self.assertFalse((real_dir / "out.json").exists())
+
+    def test_seed_refs_cached_skip_limit_unknown_and_validation(self):
+        self.add_pdf(
+            "cached_ref.pdf",
+            ["Already cached cited paper."],
+            {"title": "Already Cached Paper", "doi": "10.1234/already-cached"},
+        )
+        seed_id, _ = self.add_pdf(
+            "citing.pdf",
+            [
+                "Survey of offline reference seeding.",
+                (
+                    "References\n"
+                    "[1] 10.1234/already-cached\n"
+                    "[2] 10.1234/missing-target-a\n"
+                    "[3] arXiv:2402.54321v1\n"
+                ),
+            ],
+            {"title": "Citing Paper", "doi": "10.1234/citing-paper"},
+        )
+
+        # Cached-skip: 1 already cached, 2 queued
+        seeded = self.call(
+            "papers",
+            "seed-refs",
+            seed_id,
+            "--limit",
+            "10",
+            PAPERBRIDGE_OFFLINE="1",
+        )
+        self.assertEqual(seeded["already_cached"], 1)
+        self.assertEqual(seeded["queued"], 2)
+        self.assertGreaterEqual(seeded["candidates_found"], 3)
+
+        # --limit 1 caps queued count to 1
+        queue_path = self.root / "mirror-queue.jsonl"
+        queue_path.unlink()
+        capped = self.call(
+            "papers",
+            "seed-refs",
+            seed_id,
+            "--limit",
+            "1",
+            PAPERBRIDGE_OFFLINE="1",
+        )
+        self.assertEqual(capped["queued"], 1)
+
+        # Unknown ID offline yields 0 candidates and 0 queued
+        unknown = self.call(
+            "papers",
+            "seed-refs",
+            "10.9999/unknown-offline-id",
+            PAPERBRIDGE_OFFLINE="1",
+        )
+        self.assertEqual(unknown["candidates_found"], 0)
+        self.assertEqual(unknown["queued"], 0)
+
+        # --limit 0 -> exit 2 usage
+        bad_limit = self.call("papers", "seed-refs", seed_id, "--limit", "0", code=2)
+        self.assertEqual(bad_limit["error"], "usage")
+
+    def test_enrich_arxiv_doi_dry_run_unchanged_empty_and_validation(self):
+        # Empty corpus returns zero counts
+        empty = self.call("papers", "enrich", PAPERBRIDGE_ALLOW_PROVIDERS="1")
+        self.assertEqual(empty["inspected"], 0)
+        self.assertEqual(empty["enriched"], 0)
+
+        # Invalid --concurrency values -> exit 2 usage
+        for bad_c in ("0", "9"):
+            err = self.call("papers", "enrich", "--concurrency", bad_c, code=2)
+            self.assertEqual(err["error"], "usage", f"concurrency={bad_c}")
+
+        # Add paper with arXiv ID only (no doi/authors/venue/year)
+        arxiv_id, _ = self.add_pdf(
+            "arxiv_only.pdf",
+            ["Preprint content for arXiv-derived Crossref enrichment."],
+            {"title": "ArXiv Derived Paper", "arxiv_id": "2401.99999"},
+        )
+
+        class CrossrefHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                decoded = unquote(urlsplit(self.path).path).lower()
+                if "/crossref/works/10.48550/arxiv.2401.99999" in decoded:
+                    payload = json.dumps(
+                        {
+                            "status": "ok",
+                            "message": {
+                                "DOI": "10.48550/arXiv.2401.99999",
+                                "title": ["ArXiv Derived Paper"],
+                                "author": [{"given": "Grace", "family": "Hopper"}],
+                                "container-title": ["arXiv Preprints"],
+                                "issued": {"date-parts": [[2024]]},
+                            },
+                        }
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                elif "/crossref/works/10.1234/no-new-fields" in decoded:
+                    payload = json.dumps(
+                        {
+                            "status": "ok",
+                            "message": {
+                                "DOI": "10.1234/no-new-fields",
+                                "title": ["Sparse Paper"],
+                            },
+                        }
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                else:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), CrossrefHandler)
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        fixture_env = {
+            "PAPERBRIDGE_ALLOW_PROVIDERS": "1",
+            "PAPERBRIDGE_PROVIDER_FIXTURE_PORT": str(server.server_port),
+        }
+
+        # --dry-run leaves corpus.json byte-identical
+        manifest = self.root / "corpus.json"
+        before_bytes = manifest.read_bytes()
+        dry = self.call("papers", "enrich", "--dry-run", **fixture_env)
+        self.assertEqual(dry["inspected"], 1)
+        self.assertEqual(dry["enriched"], 1)
+        self.assertTrue(dry["dry_run"])
+        self.assertEqual(manifest.read_bytes(), before_bytes)
+
+        # Live enrich backfills doi, authors, venue, year via 10.48550/arXiv.<id>
+        live = self.call("papers", "enrich", **fixture_env)
+        self.assertEqual(live["inspected"], 1)
+        self.assertEqual(live["enriched"], 1)
+        self.assertEqual(live["unchanged"], 0)
+        self.assertEqual(live["failed"], 0)
+        opened = self.call("papers", "open", arxiv_id, "--want", "metadata")
+        self.assertEqual(opened["metadata"]["doi"].lower(), "10.48550/arxiv.2401.99999")
+        self.assertEqual(opened["metadata"]["authors"], ["Hopper, Grace"])
+        self.assertEqual(opened["metadata"]["venue"], "arXiv Preprints")
+        self.assertEqual(opened["metadata"]["year"], "2024")
+
+        # When Crossref returns no new fields -> unchanged == 1, enriched == 0
+        self.add_pdf(
+            "sparse.pdf",
+            ["Sparse metadata paper."],
+            {"title": "Sparse Paper", "doi": "10.1234/no-new-fields"},
+        )
+        noop = self.call("papers", "enrich", **fixture_env)
+        self.assertEqual(noop["inspected"], 1)
+        self.assertEqual(noop["unchanged"], 1)
+        self.assertEqual(noop["enriched"], 0)
+        self.assertEqual(noop["failed"], 0)
+
+    def test_verify_missing_text_orphan_text_repair_and_damaged_records(self):
+        _, paper = self.add_pdf(
+            "text_check.pdf",
+            ["Indexed fulltext blob for verify coverage."],
+            {"title": "Text Verify Paper", "authors": ["Ada Lo"], "year": 2024},
+        )
+        digest = paper["file"]["hash"]
+        text_blob = self.root / "text" / digest[:2] / f"{digest}.txt"
+        self.assertTrue(text_blob.is_file())
+        saved_text = text_blob.read_bytes()
+
+        # Missing text blob reported in missing_text
+        text_blob.unlink()
+        missing = self.call("papers", "verify")
+        self.assertEqual(len(missing["missing_text"]), 1)
+        text_blob.write_bytes(saved_text)
+
+        # Orphan text/ff/orphan.txt detected and pruned by --repair
+        orphan_txt = self.root / "text" / "ff" / "orphan.txt"
+        orphan_txt.parent.mkdir(parents=True, exist_ok=True)
+        orphan_txt.write_text("stale orphan extracted text")
+        with_orphan = self.call("papers", "verify")
+        self.assertIn(str(orphan_txt), with_orphan["orphan_files"])
+
+        repaired = self.call("papers", "verify", "--repair")
+        self.assertTrue(repaired["ok"])
+        self.assertEqual(repaired["repair"]["pruned_text"], 1)
+        self.assertFalse(orphan_txt.exists())
+
+        # Damaged record in corpus.json -> ok: false, exit 1, damaged_records: 1
+        manifest = self.root / "corpus.json"
+        data = json.loads(manifest.read_text())
+        data["papers"].append({"corrupt_row": 123})
+        manifest.write_text(json.dumps(data))
+
+        damaged = self.call("papers", "verify", code=1)
+        self.assertFalse(damaged["ok"])
+        self.assertEqual(damaged["damaged_records"], 1)
+
+    def test_merge_skips_metadata_only_and_bitrot_and_missing_source(self):
+        dst_corpus = self.home / "dst-merge"
+        missing_src = self.home / "no-such-src"
+
+        # Missing source corpus.json fails with exit 1 not_found
+        miss_err = self.call(
+            "papers",
+            "merge",
+            str(missing_src),
+            "--corpus",
+            str(dst_corpus),
+            code=1,
+        )
+        self.assertEqual(miss_err["error"], "not_found")
+
+        # Build source corpus: 1 valid PDF + 1 bit-rot PDF + 1 metadata-only row
+        src_corpus = self.home / "src-merge"
+        valid_id, _ = self.add_pdf(
+            "valid_src.pdf",
+            ["Valid PDF payload for selective merge."],
+            {
+                "title": "Valid Merge Paper",
+                "authors": ["Ada Lo", "Bo Li"],
+                "doi": "10.1234/valid-merge",
+                "venue": "MergeConf",
+                "year": 2024,
+            },
+            corpus=src_corpus,
+        )
+        _, rot_paper = self.add_pdf(
+            "rot_src.pdf",
+            ["Bit-rot PDF payload."],
+            {"title": "Bit-Rot Paper", "authors": ["Cy Po"], "year": 2024},
+            corpus=src_corpus,
+        )
+        rot_path = Path(rot_paper["file"]["path"])
+        rot_path.write_bytes(rot_path.read_bytes() + b"BITROT")
+
+        src_manifest = src_corpus / "corpus.json"
+        data = json.loads(src_manifest.read_text())
+        data["papers"].append(
+            {
+                "paper": {
+                    "metadata": {
+                        "id": "abcdef012345",
+                        "title": "Metadata Only Entry",
+                        "authors": ["Di Ru"],
+                    }
+                }
+            }
+        )
+        src_manifest.write_text(json.dumps(data))
+
+        merged = self.call(
+            "papers", "merge", str(src_corpus), "--corpus", str(dst_corpus)
+        )
+        self.assertEqual(merged, {"merged": 1, "skipped": 2, "errors": 0})
+
+        opened = self.call(
+            "papers",
+            "open",
+            valid_id,
+            "--want",
+            "metadata",
+            "--corpus",
+            str(dst_corpus),
+        )
+        self.assertEqual(opened["metadata"]["authors"], ["Ada Lo", "Bo Li"])
+        self.assertEqual(opened["metadata"]["doi"], "10.1234/valid-merge")
+        self.assertEqual(opened["metadata"]["venue"], "MergeConf")
+
+    def test_catalog_cache_v3_indexed_lookups_and_invalidation(self):
+        id1, paper1 = self.add_pdf(
+            "cache_primary.pdf",
+            ["Indexed catalog cache v3 lookup parity test content."],
+            {
+                "title": "Catalog Cache Primary",
+                "authors": ["Ada Lo"],
+                "doi": "10.5555/Shared.DOI",
+                "arxiv_id": "2305.01234",
+                "isbn": "978-0-306-40615-7",
+                "year": 2024,
+            },
+        )
+        hash1 = paper1["file"]["hash"]
+
+        # Inject a metadata-only row BEFORE paper1 sharing the same DOI (tests full-text
+        # tie-breaker) and a row sharing hash1[:4] (tests ambiguous_id on 4-char prefix).
+        manifest = self.root / "corpus.json"
+        data = json.loads(manifest.read_text())
+        alt_char = "0" if hash1[4] != "0" else "1"
+        ambig_id = hash1[:4] + alt_char + "deadbee"
+        meta_only_row = {
+            "paper": {
+                "metadata": {
+                    "id": ambig_id,
+                    "title": "Metadata Only Shared DOI",
+                    "doi": "10.5555/Shared.DOI",
+                }
+            }
+        }
+        data["papers"].insert(0, meta_only_row)
+        manifest.write_text(json.dumps(data))
+
+        self.call("papers", "reindex")
+        # Poll until corpus.json passes settled() (max(mtime, ctime) > 2s) and warm search
+        # populates SQLite catalog_cache at schema v3.
+        db_path = self.root / "paperbridge-fts.sqlite3"
+        deadline = time.monotonic() + 6.0
+        ver = 0
+        count = 0
+        while time.monotonic() < deadline:
+            st = manifest.stat()
+            if time.time() - max(st.st_mtime, st.st_ctime) > 2.2:
+                self.call("papers", "search", "catalog cache", "--cache", "only")
+                with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                    ver = conn.execute("PRAGMA user_version").fetchone()[0]
+                    count = conn.execute(
+                        "SELECT COUNT(*) FROM catalog_cache"
+                    ).fetchone()[0]
+                if ver >= 3 and count == 2:
+                    break
+            time.sleep(0.1)
+        self.assertGreaterEqual(ver, 3)
+        self.assertEqual(count, 2)
+
+        # Verify v3 index columns and mutate cached row_json (without touching corpus.json)
+        # to prove all 5 indexed lookups actually hit catalog_cache rather than falling back.
+        with contextlib.closing(sqlite3.connect(db_path)) as conn:
+            row = conn.execute(
+                "SELECT doi_norm, arxiv_norm, isbn_norm, row_json "
+                "FROM catalog_cache WHERE id = ?",
+                (id1,),
+            ).fetchone()
+            self.assertIsNotNone(row)
+            doi_norm, arxiv_norm, isbn_norm, row_json = row
+            self.assertEqual(doi_norm, "10.5555/shared.doi")
+            self.assertEqual(arxiv_norm, "2305.01234")
+            self.assertEqual(isbn_norm, "9780306406157")
+            self.assertTrue(row_json)
+            cached_obj = json.loads(row_json)
+            cached_obj["paper"]["metadata"]["title"] = "From Catalog Cache"
+            conn.execute(
+                "UPDATE catalog_cache SET row_json = ? WHERE id = ?",
+                (json.dumps(cached_obj), id1),
+            )
+            conn.commit()
+
+        # Indexed lookups: exact ID, unique 6-char hash prefix, DOI (case-insensitive + full-text
+        # tie-breaker), arXiv ID, and ISBN — all must serve from catalog_cache.
+        for query in (
+            id1,
+            hash1[:6],
+            "10.5555/shared.doi",
+            "arxiv:2305.01234",
+            "978-0-306-40615-7",
+        ):
+            opened = self.call("papers", "open", query, "--want", "metadata")
+            self.assertEqual(
+                opened["metadata"]["paper_id"], id1, f"lookup failed for {query}"
+            )
+            self.assertEqual(
+                opened["metadata"]["title"],
+                "From Catalog Cache",
+                f"expected catalog_cache hit for {query}",
+            )
+
+        # Ambiguous 4-char hash prefix -> exit 1 ambiguous_id
+        ambig = self.call("papers", "open", hash1[:4], "--want", "metadata", code=1)
+        self.assertEqual(ambig["error"], "ambiguous_id")
+
+        # External corpus.json edit invalidates catalog_cache immediately
+        edited = json.loads(manifest.read_text())
+        for row in edited["papers"]:
+            if row["paper"]["metadata"]["id"] == id1:
+                row["paper"]["metadata"]["title"] = "Externally Edited Title"
+        manifest.write_text(json.dumps(edited))
+
+        after_edit = self.call("papers", "open", id1, "--want", "metadata")
+        self.assertEqual(after_edit["metadata"]["title"], "Externally Edited Title")
+
+    def test_search_snippets_utf8_pagination_and_metadata_only(self):
+        id_utf8, paper_utf8 = self.add_pdf(
+            "utf8_snip.pdf",
+            ["Placeholder text replaced with multi-byte UTF-8."],
+            {"title": "UTF8 Snippet Paper", "authors": ["Ada Lo"], "year": 2024},
+        )
+        digest = paper_utf8["file"]["hash"]
+        text_path = self.root / "text" / digest[:2] / f"{digest}.txt"
+        text_path.write_text(
+            "Éclairage résumé café "
+            + ("日本語テスト" * 10)
+            + " hermeticneedle "
+            + ("漢字仮名交じり" * 10)
+            + " naïve über façade.",
+            encoding="utf-8",
+        )
+
+        self.add_pdf(
+            "page_two.pdf",
+            ["Secondary paper containing hermeticneedle for pagination testing."],
+            {"title": "Pagination Second Paper", "authors": ["Bo Li"], "year": 2023},
+        )
+
+        # Inject a metadata-only paper matched by title (no text blob)
+        manifest = self.root / "corpus.json"
+        data = json.loads(manifest.read_text())
+        data["papers"].append(
+            {
+                "paper": {
+                    "metadata": {
+                        "id": "fedcba987654",
+                        "title": "UniqueMetaOnlyTitle Study",
+                        "authors": ["Cy Po"],
+                    }
+                }
+            }
+        )
+        manifest.write_text(json.dumps(data))
+        self.call("papers", "reindex")
+
+        # Multi-byte UTF-8 boundary safety + highlight markers
+        both = self.call(
+            "papers",
+            "search",
+            "hermeticneedle",
+            "--cache",
+            "only",
+            "--snippets",
+        )
+        self.assertEqual(len(both["hits"]), 2)
+        utf8_hit = next(
+            h for h in both["hits"] if h["hit_id"] == f"paperseed:{id_utf8}"
+        )
+        self.assertIn("snippet", utf8_hit)
+        self.assertIn("«hermeticneedle»", utf8_hit["snippet"])
+        self.assertIn("…", utf8_hit["snippet"])
+        self.assertNotIn("\ufffd", utf8_hit["snippet"])
+
+        # --limit 1 --offset 1 --snippets pagination
+        paged = self.call(
+            "papers",
+            "search",
+            "hermeticneedle",
+            "--cache",
+            "only",
+            "--limit",
+            "1",
+            "--offset",
+            "1",
+            "--snippets",
+        )
+        self.assertEqual(len(paged["hits"]), 1)
+        self.assertEqual(paged["hits"][0]["hit_id"], both["hits"][1]["hit_id"])
+        self.assertIn("snippet", paged["hits"][0])
+        self.assertIn("«", paged["hits"][0]["snippet"])
+
+        # Metadata-only paper matched by title with --snippets omits snippet
+        meta_hit = self.call(
+            "papers",
+            "search",
+            "UniqueMetaOnlyTitle",
+            "--cache",
+            "only",
+            "--snippets",
+        )
+        self.assertEqual(len(meta_hit["hits"]), 1)
+        self.assertEqual(meta_hit["hits"][0]["hit_id"], "paperseed:fedcba987654")
+        self.assertNotIn("snippet", meta_hit["hits"][0])
 
 
 if __name__ == "__main__":
